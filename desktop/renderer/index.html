@@ -78,6 +78,13 @@
                 <input type="file" id="inputs-file" multiple hidden>
               </div>
             </div>
+            <div class="field">
+              <span>代码目录 <small style="font-weight:400">（可选：项目文件夹之外、子 agent 需要读写的代码仓库，如前端、后端；项目文件夹本身可以只用来存放记录和文档）</small></span>
+              <div class="inputs-list" id="dirs-list"></div>
+              <div class="inputs-actions">
+                <button class="btn small" id="dirs-add">＋ 添加目录</button>
+              </div>
+            </div>
             <div class="row between">
               <div class="opts">
                 <label class="check"><input type="checkbox" id="run-dry"> 只预览每步的调用命令（不执行）</label>

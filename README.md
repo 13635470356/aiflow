@@ -23,6 +23,7 @@ aiflow wf show default        # 看默认工作流的分工
 cd 你的项目
 aiflow run default --task "给后台加一个用户导出 Excel 的功能"
 aiflow run default --task-file 需求.md --dry-run   # 只看每步会调用什么，不真正执行
+aiflow run quick --task "..." --dir D:\code\web --dir D:\code\server   # 代码在项目文件夹之外时，用 --dir 授权子 agent 读写
 ```
 
 在拍板步骤可以：`y` 通过 ｜ `e` 用记事本改方案再通过 ｜ `r` 写意见，让 AI 重做上一步 ｜ `n` 终止。
@@ -68,6 +69,7 @@ aiflow run default --task-file 需求.md --dry-run   # 只看每步会调用什�
   - Confluence：设置 → 集成 填写令牌后自动拉取页面正文。
   - Figma：填写个人访问令牌后自动导出画板为 PNG，并提取界面文字；链接带 `node-id` 时只导出那个节点。
   - 其他网页：直接抓取正文；需要登录或取不到时，会把链接交给子 agent 用它自己的 MCP / 工具访问。
+- **代码目录**：项目文件夹可以只放记录和文档，代码放在别处。桌面版"＋ 添加目录"，命令行 `--dir`（可多次），工作流 `dirs` 字段。claude/codex 会追加 `--add-dir`，每个代码仓库单独生成本次运行的 diff。
 - **产出物**：需求定稿（docs/aiflow/SPEC.md）、实施方案（docs/aiflow/PLAN.md）、代码检查报告、代码变更（与运行前对比的完整 diff）。桌面版在"📄 成果"标签页和"记录"页查看；工作流步骤用 `"artifact": "名称"` 标记。
 - **每一步的输入输出**：桌面版点时间线上的任意一步，左边是发给 agent 的完整提示词，右边是它的输出，还有你在这一步的回答和拍板。
 
@@ -141,7 +143,7 @@ aiflow wf init default     # 复制到 项目/.aiflow/workflows/default.json
 
 | 工具 | 非交互命令 | 可改代码模式追加 |
 |------|-----------|------------------|
-| claude | `claude -p` ← stdin | `--permission-mode acceptEdits` |
+| claude | `claude -p` ← stdin | `--permission-mode bypassPermissions` |
 | codex | `codex exec --skip-git-repo-check -` ← stdin | `--full-auto` |
 | agy | `agy -p "去读提示词文件"` | `--mode accept-edits` |
 | gemini | `gemini` ← stdin | `--approval-mode auto_edit` |
@@ -164,6 +166,7 @@ aiflow wf init default     # 复制到 项目/.aiflow/workflows/default.json
 
 - **agy -p 在被程序调用（非 TTY）时**有已知的卡住/不输出问题（官方 issue #76、#318）。aiflow 会关闭 stdin 并按 `timeoutMin` 超时杀进程。
   如果仍不行，把 `roles` 里的 agy 换成 `gemini`。
+- 子 agent 报错、超时或没有输出时会停下来问你重试 / 忽略 / 终止（无人值守时直接终止），不会把报错当结果继续往下传。
 - 第 5、6 步串行执行，避免两个工具同时改同一个仓库产生冲突。建议在 git 仓库里跑，方便回滚。
 
 ## 路线图（GUI）

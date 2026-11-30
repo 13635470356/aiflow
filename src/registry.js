@@ -2,6 +2,8 @@
 // args 中的占位符：
 //   {{EDIT}}   -> 当步骤 mode 为 "edit" 时替换为 editArgs，否则删除
 //   {{PROMPT}} -> promptVia 为 "arg"/"file" 时替换为提示词（file 模式会替换为"请读取某文件"的短指令）
+//   {{DIRS}}   -> 每个额外代码目录展开一次 dirArgs（其中 {{DIR}} 换成目录路径）；没有额外目录时删除
+//                 args 里没有 {{DIRS}} 的工具拿不到目录授权，只能从提示词里得知目录
 // promptVia:
 //   stdin -> 提示词通过标准输入传入（最稳，不受 Windows 命令行 8191 字符限制）
 //   file  -> 提示词写入文件，命令行只传一句"去读这个文件"（适合不支持 stdin 的工具）
@@ -15,11 +17,14 @@ export const KNOWN_TOOLS = {
     bins: ['claude'],
     winExtraPaths: ['%USERPROFILE%\\.local\\bin\\claude.exe', '%APPDATA%\\npm\\claude.cmd'],
     versionArgs: ['--version'],
-    args: ['-p', '--output-format', 'stream-json', '--verbose', '{{EDIT}}'],
+    args: ['-p', '--output-format', 'stream-json', '--verbose', '{{EDIT}}', '{{DIRS}}'],
     stream: 'claude-json', // 解析事件流，实时显示工具调用/思考文本
     promptVia: 'stdin',
-    editArgs: ['--permission-mode', 'acceptEdits'],
-    interactiveArgs: ['{{EDIT}}', '{{PROMPT}}'],
+    // -p 模式没人能点"同意"，acceptEdits 会拒绝 git/node 等命令和工作目录外的操作，所以改代码时放开全部权限
+    editArgs: ['--permission-mode', 'bypassPermissions'],
+    // --add-dir 是可变参数，会吞掉后面的非选项参数，所以交互模式下放在 {{PROMPT}} 之后
+    dirArgs: ['--add-dir', '{{DIR}}'],
+    interactiveArgs: ['{{EDIT}}', '{{PROMPT}}', '{{DIRS}}'],
     strengths: '主控、长任务推理、整合',
     // 用于 aiflow skills 列出能力；~ 为用户目录，. 为当前项目
     skillDirs: { skill: ['~/.claude/skills', './.claude/skills'], command: ['~/.claude/commands', './.claude/commands'], agent: ['~/.claude/agents', './.claude/agents'], plugin: ['~/.claude/plugins/installed_plugins.json'], rules: ['./CLAUDE.md', '~/.claude/CLAUDE.md'], mcp: ['./.mcp.json', '~/.claude.json'] },
@@ -29,10 +34,11 @@ export const KNOWN_TOOLS = {
     bins: ['codex'],
     winExtraPaths: ['%APPDATA%\\npm\\codex.cmd'],
     versionArgs: ['--version'],
-    args: ['exec', '{{EDIT}}', '--skip-git-repo-check', '-'],
+    args: ['exec', '{{EDIT}}', '{{DIRS}}', '--skip-git-repo-check', '-'],
     promptVia: 'stdin',
     editArgs: ['--full-auto'],
-    interactiveArgs: ['{{EDIT}}', '{{PROMPT}}'],
+    dirArgs: ['--add-dir', '{{DIR}}'],
+    interactiveArgs: ['{{EDIT}}', '{{DIRS}}', '{{PROMPT}}'],
     strengths: '代码审核、参数检查',
     skillDirs: { skill: ['~/.codex/skills', '~/.agents/skills', './.agents/skills'], command: ['~/.codex/prompts'], rules: ['./AGENTS.md', '~/.codex/AGENTS.md'], mcp: ['~/.codex/config.toml'] },
   },

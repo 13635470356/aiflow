@@ -76,10 +76,11 @@ export class JobManager {
 
   finish(j, r) {
     j.status = r.ok ? 'done' : j.controller?.signal.aborted ? 'stopped' : 'failed';
+    j.unmet = !!r.unmet;   // 完成了，但有循环到上限仍未满足结束条件
     j.error = r.error || null;
     j.runDir = r.runDir || j.runDir;
     j.endedAt = new Date().toISOString();
-    if (j.scheduleId) recordResult(j.scheduleId, { status: j.status, runDir: j.runDir, error: j.error, at: j.startedAt, jobId: j.id });
+    if (j.scheduleId) recordResult(j.scheduleId, { status: j.unmet ? 'done-unmet' : j.status, runDir: j.runDir, error: j.error, at: j.startedAt, jobId: j.id });
     this.onChange(this.view(j));
     this.pump();
   }

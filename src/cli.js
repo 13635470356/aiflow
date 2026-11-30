@@ -17,12 +17,13 @@ aiflow — 本机 AI 编程 CLI 编排器
   aiflow wf list                    列出可用工作流
   aiflow wf show <名称>             查看工作流的分工
   aiflow wf init [名称]             把内置工作流复制到当前项目 .aiflow/workflows/ 以便自定义
-  aiflow run <工作流> --task "<需求>" | --task-file <文件> [--file 素材 ...] [--link 网址 ...] [--dry-run] [--yes]
+  aiflow run <工作流> --task "<需求>" | --task-file <文件> [--file 素材 ...] [--link 网址 ...] [--dir 代码目录 ...] [--dry-run] [--yes]
                                     --file 可多次：Word/PPT/Excel/PDF/图片等；--link 可多次：Confluence/Figma/网页
+                                    --dir 可多次：项目目录之外、子 agent 需要读写的代码目录（如前端、后端仓库）
   aiflow skills [工具id]            列出各工具已安装的 skill/命令/子代理/插件/规则/MCP
   aiflow stats [--days 30]          各工具/角色的调用次数、成功率、耗时、费用、提问次数
   aiflow schedule list               查看定时任务
-  aiflow schedule add --name 名称 --task "需求" [--workflow quick] [--cwd 项目路径]
+  aiflow schedule add --name 名称 --task "需求" [--workflow quick] [--cwd 项目路径] [--dir 代码目录 ...]
          (--daily 09:00 | --weekdays 09:00 | --every 3 | --at 2026-11-25T09:00 | --cron "0 9 * * 1-5") [--wait]
   aiflow schedule rm|enable|disable <id>
   aiflow scheduler                  后台执行定时任务（无界面，全部按无人值守执行；桌面版开着时不需要它）
@@ -36,7 +37,7 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const k = a.slice(2);
       const v = i + 1 < argv.length && !argv[i + 1].startsWith('--') ? argv[++i] : true;
-      if (k === 'file' || k === 'link') (opts[k] ||= []).push(v);
+      if (k === 'file' || k === 'link' || k === 'dir') (opts[k] ||= []).push(v);
       else opts[k] = v;
     } else pos.push(a);
   }
@@ -137,7 +138,7 @@ export async function main(argv) {
       const wf = loadWorkflow(cwd, pos[1] || 'default');
       const task = opts['task-file'] ? fs.readFileSync(opts['task-file'], 'utf8') : opts.task;
       if (!task) throw new Error('需要 --task "需求描述" 或 --task-file 需求.md');
-      const inputs = { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [] };
+      const inputs = { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [], dirs: (opts.dir || []).map((d) => path.resolve(cwd, d)) };
       for (const f of inputs.files) if (!fs.existsSync(f)) throw new Error(`素材文件不存在：${f}`);
       await runCli(wf, { task, inputs, cfg, cwd, dryRun: !!opts['dry-run'], autoApprove: !!opts.yes });
       break;
@@ -187,7 +188,7 @@ export async function main(argv) {
           : opts.weekdays ? { kind: 'weekly', days: [1, 2, 3, 4, 5], time: opts.weekdays } : { kind: 'daily', time: opts.daily || '09:00' };
         const wcwd = path.resolve(opts.cwd || cwd);
         const wf = loadWorkflow(wcwd, opts.workflow || 'quick');
-        const x = S.upsertSchedule({ name: opts.name, cwd: wcwd, workflow: wf.__file, task: opts['task-file'] ? fs.readFileSync(opts['task-file'], 'utf8') : opts.task, inputs: { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [] }, when, approval: opts.wait ? 'wait' : 'auto' });
+        const x = S.upsertSchedule({ name: opts.name, cwd: wcwd, workflow: wf.__file, task: opts['task-file'] ? fs.readFileSync(opts['task-file'], 'utf8') : opts.task, inputs: { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [], dirs: (opts.dir || []).map((d) => path.resolve(cwd, d)) }, when, approval: opts.wait ? 'wait' : 'auto' });
         console.log(c.green(`已添加 ${x.id}：${S.describeWhen(x.when)}，下次 ${new Date(x.nextRun).toLocaleString()}`));
         if (x.approval === 'wait') console.log(c.yellow('"等我拍板"的计划需要桌面版开着（或 aiflow ui），由界面弹窗拍板。'));
       } else if (sub === 'rm') { S.deleteSchedule(pos[2]); console.log('已删除'); }
@@ -208,7 +209,7 @@ export async function main(argv) {
               else if (type === 'tool-done') console.log(`${stamp()} ${tag} ${d.tool} ${d.ok ? '完成' : '失败'} ${(d.ms / 1000).toFixed(0)}s`);
               else if (type === 'artifact') console.log(`${stamp()} ${tag} 📄 ${d.title}：${d.file}`);
               else if (type === 'error') console.log(`${stamp()} ${tag} ${c.red('✘ ' + d.message)}`);
-              else if (type === 'done') console.log(`${stamp()} ${tag} ${c.green('✔ 完成')} ${d.runDir}`);
+              else if (type === 'done') console.log(`${stamp()} ${tag} ${d.unmet ? c.yellow('⚠ 完成（未达标）') : c.green('✔ 完成')} ${d.runDir}`);
             },
             approve: async () => ({ decision: 'y' }), answer: async () => 'auto', confirm: async () => false,
             choose: async ({ options }) => options[0].key, pickFile: async () => null, interactive: async () => 0,

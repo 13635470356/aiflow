@@ -13,7 +13,8 @@
 //   parallel 两种用法：
 //     roles/tools + prompt           多个工具做同一件事（只读，交叉验证）
 //     steps + isolation:"worktree"   多个不同的步骤同时做，各自在独立 git worktree 里改代码，完成后合并回工作区
-// 通用字段：id, title, when, role|tool, prompt, mode(read|edit), timeoutMin, ask, maxAsks, use, args, artifact（产出物名称）
+// 通用字段：id, title, when, role|tool, prompt, mode(read|edit), timeoutMin, ask, maxAsks, use, args, dirs（额外代码目录）, artifact（产出物名称）
+// 额外代码目录 = 工作流 dirs + 运行时 inputs.dirs + 步骤 dirs：通过工具的 dirArgs 授权访问，并写进提示词
 import fs from 'node:fs';
 import path from 'node:path';
 import { toolDef, HOME_DIR } from './config.js';
@@ -72,11 +73,12 @@ export function resolveTool(ref, wf, cfg, warn) {
   return id;
 }
 
-function fillArgs(template, def, mode, promptArg) {
+function fillArgs(template, def, mode, promptArg, dirs = []) {
   const args = [];
   for (const a of template) {
     if (a === '{{EDIT}}') { if (mode === 'edit') args.push(...(def.editArgs || [])); }
     else if (a === '{{PROMPT}}') args.push(promptArg);
+    else if (a === '{{DIRS}}') { for (const d of dirs) args.push(...(def.dirArgs || []).map((x) => (x === '{{DIR}}' ? d : x))); }
     else args.push(a);
   }
   return args;
@@ -84,6 +86,35 @@ function fillArgs(template, def, mode, promptArg) {
 
 const relPath = (cwd, p) => path.relative(cwd, p).split(path.sep).join('/');
 const fileInstruction = (rel) => `请读取文件 ${rel} 中的完整任务说明，并严格按其要求执行。`;
+/** 把目录列表解析成绝对路径（相对路径以项目目录为基准），不存在就报错 */
+function resolveDirs(list, base, ctx) {
+  return (list || []).map((d) => {
+    const abs = path.resolve(base, render(String(d), ctx));
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) throw new Error(`代码目录不存在：${abs}`);
+    return abs;
+  });
+}
+const dirKey = (d) => (process.platform === 'win32' ? path.resolve(d).toLowerCase() : path.resolve(d));
+const uniqDirs = (dirs) => [...new Map(dirs.map((d) => [dirKey(d), d])).values()];
+// 循环轮次标记：嵌套循环用 .i2-1 这样的路径，全部是第 1 轮时不加
+const iterTag = (ctx) => ((ctx.iterPath || []).some((k) => k > 1) ? `.i${ctx.iterPath.join('-')}` : '');
+/** 收集所有步骤（含嵌套）声明的 dirs */
+function stepDirsOf(steps, ctx, base) {
+  return (steps || []).flatMap((s) => [...resolveDirs(s.dirs, base, ctx), ...stepDirsOf(s.steps, ctx, base)]);
+}
+
+/** 额外代码目录的说明：告诉子 agent 去哪里读写，以及哪些改动是运行前就有的（别当成本次任务的改动） */
+function dirsNote(dirs, env) {
+  if (!dirs.length) return '';
+  const lines = dirs.map((d) => {
+    const dirty = env.preDirty.get(dirKey(d));
+    if (!dirty?.length) return `- ${d}`;
+    const shown = dirty.slice(0, 30).map((x) => `    ${x}`).join('\n');
+    return `- ${d}\n  运行前已有以下未提交改动，不是本次任务产生的：\n${shown}${dirty.length > 30 ? `\n    ……共 ${dirty.length} 项` : ''}`;
+  });
+  return `\n\n【相关代码目录】本任务还涉及以下目录（不在当前工作目录内，可以直接读写）：\n${lines.join('\n')}`;
+}
+
 const short = (args) => args.map((a) => (a.length > 50 ? a.slice(0, 47) + '...' : a)).join(' ');
 
 // ───────── 统计 ─────────
@@ -99,6 +130,7 @@ function saveRun(env) {
   try {
     fs.writeFileSync(path.join(env.runDir, 'run.json'), JSON.stringify({
       id: path.basename(env.runDir), workflow: env.wfName, workflowFile: env.wf.__file, task: env.task, inputs: env.inputs,
+      dirs: env.dirs, unmet: env.unmet?.length ? env.unmet : undefined,
       startedAt: env.startedAt, endedAt: env.endedAt, status: env.status, error: env.error,
       calls: env.calls, artifacts: env.artifacts, log: env.log,
     }, null, 2));
@@ -161,7 +193,8 @@ async function callOnce(toolId, prompt, env, info) {
   const def = toolDef(cfg, toolId);
   const exe = cfg.detected[toolId]?.path;
   if (!def || !exe) throw new Error(`工具 ${toolId} 不可用，先检测工具`);
-  const base = `${info.stepId}.${toolId}${info.round ? '.r' + info.round : ''}`;
+  // 文件名带上 loop 轮次和本步第几次调用，避免后一轮覆盖前一轮
+  const base = `${info.stepId}.${toolId}${info.iterTag || ''}${info.round ? '.r' + info.round : ''}${info.retry ? '.retry' + info.retry : ''}`;
   const promptFile = path.join(runDir, 'prompts', `${base}.md`);   // 记录用
   fs.mkdirSync(path.dirname(promptFile), { recursive: true });
   fs.writeFileSync(promptFile, prompt);
@@ -173,39 +206,50 @@ async function callOnce(toolId, prompt, env, info) {
     fs.writeFileSync(readFile, prompt);
   }
   const instr = fileInstruction(relPath(cwd, readFile)) + '直接输出结果。';
-  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr), ...(info.extraArgs || [])];
+  const dirs = info.dirs || [];
+  if (dirs.length && !def.args.includes('{{DIRS}}') && !env.dirWarned.has(toolId)) {
+    env.dirWarned.add(toolId);
+    ui.event('info', { level: 'warn', text: `${toolId} 不支持授权额外代码目录，只能从提示词得知目录，可能无权访问` });
+  }
+  const args = [...fillArgs(def.args, def, info.mode, def.promptVia === 'arg' ? prompt : instr, dirs), ...(info.extraArgs || [])];
   const stdin = def.promptVia === 'stdin' ? prompt : null;
 
-  const call = { stepId: info.stepId, title: info.title, tool: toolId, round: info.round || 0, promptFile, lane: env.laneDir ? relPath(env.rootCwd, env.laneDir) : null, startedAt: new Date().toISOString() };
+  const call = { stepId: info.stepId, title: info.title, tool: toolId, iter: info.iter || null, round: info.round || 0, promptFile, lane: env.laneDir ? relPath(env.rootCwd, env.laneDir) : null, startedAt: new Date().toISOString() };
   env.calls.push(call); saveRun(env);
   ui.event('tool-start', { tool: toolId, stepId: info.stepId, lane: call.lane, round: info.round, cmd: `${path.basename(exe)} ${short(args)}${stdin != null ? '  < 提示词(stdin)' : ''}`, promptFile });
   if (dryRun) {
     Object.assign(call, { ok: true, ms: 0, dryRun: true }); saveRun(env);
     ui.event('tool-done', { tool: toolId, stepId: info.stepId, ok: true, ms: 0, dryRun: true });
-    return { out: `[dry-run] ${toolId} 输出占位`, ok: true };
+    return { out: `[dry-run] ${toolId} 输出占位`, ok: true, err: '' };
   }
 
   const state = {};
-  const onLine = def.stream === 'claude-json'
+  fs.mkdirSync(path.join(runDir, 'outputs'), { recursive: true });
+  // claude 的原始事件流原样留档，出错时（如 API 400）可以看到出错前做了什么
+  const streamFile = def.stream === 'claude-json' ? path.join(runDir, 'outputs', `${base}.stream.jsonl`) : null;
+  const rawLog = streamFile ? fs.createWriteStream(streamFile) : null;
+  const handle = def.stream === 'claude-json'
     ? claudeStreamHandler(ui, toolId, info.stepId, state)
     : (stream, text) => ui.event('tool-line', { tool: toolId, stepId: info.stepId, stream, text });
+  const onLine = rawLog
+    ? (stream, line) => { rawLog.write(stream === 'stderr' ? JSON.stringify({ aiflow_stderr: line }) + '\n' : line + '\n'); handle(stream, line); }
+    : handle;
   const t0 = Date.now();
   const res = await runStreaming(exe, args, {
     stdin, cwd, onLine, signal: env.signal, cliSigint: env.cli,
     timeoutMs: (info.timeoutMin ?? cfg.defaultTimeoutMin) * 60000,
-  });
+  }).finally(() => rawLog && new Promise((r) => rawLog.end(r)));
   if (env.signal?.aborted) throw new Error('已停止');
   const ms = Date.now() - t0;
-  const out = (def.stream === 'claude-json' && state.result != null ? state.result : res.stdout).trim();
-  fs.mkdirSync(path.join(runDir, 'outputs'), { recursive: true });
+  const out = (def.stream === 'claude-json' ? state.result ?? '' : res.stdout).trim();
   const outFile = path.join(runDir, 'outputs', `${base}.md`);
   fs.writeFileSync(outFile, out);
   const ok = !res.timedOut && res.code === 0 && !state.isError && !!out;
-  Object.assign(call, { outFile, ok, ms, cost: state.cost ?? null, timedOut: res.timedOut }); saveRun(env);
+  Object.assign(call, { outFile, streamFile, ok, ms, cost: state.cost ?? null, timedOut: res.timedOut }); saveRun(env);
   ui.event('tool-done', { tool: toolId, stepId: info.stepId, ok, ms, code: res.code, timedOut: res.timedOut, cost: state.cost, outFile });
   recordStat({ workflow: env.wfName, step: info.stepId, role: info.role, tool: toolId, kind: 'headless', mode: info.mode, round: info.round || 0, ms, ok, code: res.code, timedOut: res.timedOut, outChars: out.length, costUsd: state.cost ?? null });
-  if (!out && !ok) throw new Error(`${toolId} 执行失败：${res.stderr.slice(-500)}`);
-  return { out, ok };
+  const err = res.timedOut ? '超时' : state.isError ? out : (res.stderr || '').trim() || (res.code !== 0 ? `退出码 ${res.code}` : '');
+  return { out, ok, err };
 }
 
 // 并行子 agent 同时提问时，排队一个一个问你
@@ -213,10 +257,27 @@ function withLock(env, fn) { const r = env.askQ.p.then(fn); env.askQ.p = r.catch
 
 async function callTool(toolId, basePrompt, env, info) {
   const useAsk = info.ask ?? env.wf.askUser ?? true;
-  const prompt = basePrompt + (useAsk ? ASK_PROTOCOL : '');
+  const dirs = info.dirs || env.dirs;
+  const prompt = basePrompt + dirsNote(dirs, env) + (useAsk ? ASK_PROTOCOL : '');
   const qa = [];
+  let retry = 0;
   for (let round = 0; ; round++) {
-    const { out } = await callOnce(toolId, prompt + (qa.length ? `\n\n【需求方已回答的问题】\n${qa.join('\n\n')}` : ''), env, { ...info, round });
+    const { out, ok, err } = await callOnce(toolId, prompt + (qa.length ? `\n\n【需求方已回答的问题】\n${qa.join('\n\n')}` : ''), env, { ...info, dirs, round, retry });
+    if (!ok) {
+      // 子 agent 失败（报错/超时/无输出）不能把报错当成结果继续往下传
+      const why = (err || out || '无输出').slice(-300);
+      env.ui.event('info', { level: 'err', text: `[${toolId}] 执行失败：${why}` });
+      if (env.autoApprove) throw new Error(`${toolId} 在步骤"${info.title}"执行失败：${why}`);
+      const a = await withLock(env, () => env.ui.choose({
+        question: `${toolId} 在步骤"${info.title}"执行失败：${why}`,
+        options: [{ key: 'r', label: '重试' }, { key: 'c', label: '忽略，把这次输出当作结果继续' }, { key: 'n', label: '终止' }], stepId: info.stepId,
+      }));
+      env.log.push({ step: info.stepId, tool: toolId, failed: why, decision: a, at: new Date().toISOString() });
+      saveRun(env);
+      if (a === 'n') throw new Error('已被你终止');
+      if (a === 'r') { retry++; round--; continue; }
+      return out;
+    }
     const m = useAsk && out.match(/\[\[ASK\]\]([\s\S]*?)(\[\[\/ASK\]\]|$)/);
     if (!m) return out;
     const questions = m[1].trim();
@@ -255,18 +316,20 @@ async function runInteractiveStep(step, ctx, env) {
   const def = toolDef(cfg, toolId);
   const exe = cfg.detected[toolId]?.path;
   if (!def?.interactiveArgs) throw new Error(`${toolId} 未配置 interactiveArgs`);
-  const outFile = path.join(runDir, 'outputs', `${step.id}.${toolId}.md`);
+  const tag = iterTag(ctx);
+  const outFile = path.join(runDir, 'outputs', `${step.id}.${toolId}${tag}.md`);
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
   const outRel = relPath(cwd, outFile);
-  const body = stepPrompt(step, { ...ctx, outFile: outRel });
+  const dirs = uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]);
+  const body = stepPrompt(step, { ...ctx, outFile: outRel }) + dirsNote(dirs, env);
   const tail = step.output ? '' : `\n\n【完成约定】当需求方确认没有问题后，把最终结果完整写入文件 ${outRel}，然后提醒需求方输入 /exit 退出，主控会继续后续流程。`;
-  const promptFile = path.join(runDir, 'prompts', `${step.id}.${toolId}.md`);
+  const promptFile = path.join(runDir, 'prompts', `${step.id}.${toolId}${tag}.md`);
   fs.mkdirSync(path.dirname(promptFile), { recursive: true });
   fs.writeFileSync(promptFile, body + tail);
   // 以 / 开头（斜杠命令/skill，如 /deep-interview）必须直接作为首条消息；否则让它读提示词文件
   const direct = step.promptAs === 'direct' || body.trimStart().startsWith('/');
   const first = direct ? (body + tail).replace(/\s*\n\s*/g, ' ') : fileInstruction(relPath(cwd, promptFile));
-  const args = [...fillArgs(def.interactiveArgs, def, step.mode || 'read', first), ...(step.args || [])];
+  const args = [...fillArgs(def.interactiveArgs, def, step.mode || 'read', first, dirs), ...(step.args || [])];
 
   if (step.output == null && env.laneDir) throw new Error('worktree 并行组里不能放 interactive 步骤');
   if (dryRun) {
@@ -404,7 +467,8 @@ async function resolveConflicts(step, lane, conflicts, mergeDir, ctx, env) {
     if (a === 'n') throw new Error('已被你终止');
     if (a === 'a') {
       const prompt = `你在一个 git 仓库里，正在合并两位工程师并行开发的代码，出现了冲突。\n冲突文件：\n${conflicts.map((f) => `- ${f}`).join('\n')}\n\n请逐个打开这些文件，理解双方的意图，保留两边需要的功能，删除全部冲突标记（<<<<<<< ======= >>>>>>>）。实施方案见 docs/aiflow/PLAN.md（如有）。只解决冲突，不做其他改动。完成后列出每个文件的处理方式。`;
-      await callTool(resolveTool('@main', env.wf, env.cfg), prompt, { ...env, cwd: mergeDir, laneDir: mergeDir }, { stepId: `${step.id}-merge`, title: '解决合并冲突', mode: 'edit', ask: false });
+      await callTool(resolveTool('@main', env.wf, env.cfg), prompt, { ...env, cwd: mergeDir, laneDir: mergeDir }, { stepId: `${step.id}-merge`, title: '解决合并冲突', mode: 'edit', ask: false, iterTag: iterTag(ctx) })
+        .catch((e) => { throw Object.assign(e, { keepWorktrees: true }); });
     } else {
       await ui.choose({ question: `请在这个文件夹里解决冲突（删除冲突标记）后点继续：${mergeDir}`, options: [{ key: 'c', label: '已解决，继续' }], path: mergeDir, stepId: step.id });
     }
@@ -434,7 +498,8 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     if (!(await checkWhen(step, ctx, env))) { env.log.push({ step: step.id, skipped: true }); return; }
   }
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
-  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args };
+  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args,
+    iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 
   if (type === 'agent') {
     const id = resolveTool(step.tool || step.role, env.wf, env.cfg, warn);
@@ -448,7 +513,10 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     const refs = step.roles || step.tools;
     const ids = [...new Set(refs.map((r) => resolveTool(r, env.wf, env.cfg, warn)))];
     const prompt = stepPrompt(step, ctx);
-    const outs = await Promise.all(ids.map((id, k) => callTool(id, prompt, env, { ...info, role: refs[k] })));
+    const settled = await Promise.allSettled(ids.map((id, k) => callTool(id, prompt, env, { ...info, role: refs[k] })));
+    const bad = settled.find((x) => x.status === 'rejected');
+    if (bad) throw bad.reason;
+    const outs = settled.map((x) => x.value);
     const outputs = Object.fromEntries(ids.map((id, k) => [id, outs[k]]));
     ctx.steps[step.id] = { outputs, output: ids.map((id) => `### 来自 ${id} 的结果\n\n${outputs[id]}`).join('\n\n---\n\n') };
     artifactFromOutput(env, step, ctx.steps[step.id].output);
@@ -490,8 +558,10 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     if (step.artifact) addArtifact(env, { title: step.artifact, file: dest, stepId: step.id });
   } else if (type === 'loop') {
     const max = step.max ?? 3;
+    const prevIter = ctx.iter, prevPath = ctx.iterPath || [];
     for (let k = 1; ; k++) {
       ctx.iter = k;
+      ctx.iterPath = [...prevPath, k];
       ui.event('info', { level: 'info', text: `↻ ${step.title || step.id}：第 ${k}/${max} 轮`, depth });
       await runSteps(step.steps, ctx, env, depth + 1);
       if (step.until && evalExpr(step.until, ctx, env.cwd)) { ui.event('info', { level: 'ok', text: `满足结束条件（${step.until}）` }); break; }
@@ -501,10 +571,16 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
           options: [{ key: 'c', label: '再来一轮' }, { key: 'a', label: '接受现状继续' }, { key: 'n', label: '终止' }], stepId: step.id,
         });
         if (a === 'n') throw new Error('已被你终止');
-        if (a === 'a') break;
+        if (a === 'a') {
+          env.unmet.push({ step: step.id, until: step.until, rounds: k });
+          ui.event('info', { level: 'warn', text: `${step.title || step.id}：${max} 轮后仍未满足（${step.until}），按现状继续，本次运行会标记为"未达标"` });
+          break;
+        }
       }
     }
-    delete ctx.iter;
+    ctx.iter = prevIter;
+    ctx.iterPath = prevPath;
+    if (prevIter == null) { delete ctx.iter; delete ctx.iterPath; }
   } else throw new Error(`未知步骤类型 ${type}`);
   env.log.push({ step: step.id, at: new Date().toISOString() });
   done();
@@ -520,14 +596,34 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
   const runDir = path.join(cwd, '.aiflow', 'runs', runId);
   fs.mkdirSync(runDir, { recursive: true });
   const wfName = wf.name || path.basename(wf.__file || 'wf', '.json');
-  const env = { wf, wfName, cfg, cwd, rootCwd: cwd, runDir, dryRun, autoApprove, signal, cli, ui, task, inputs: [], log: [], calls: [], artifacts: [], askQ: { p: Promise.resolve() }, startedAt: new Date().toISOString(), status: 'running' };
+  const env = { wf, wfName, cfg, cwd, rootCwd: cwd, runDir, dryRun, autoApprove, signal, cli, ui, task, inputs: [], log: [], calls: [], artifacts: [], askQ: { p: Promise.resolve() }, startedAt: new Date().toISOString(), status: 'running',
+    dirs: [], preDirty: new Map(), dirWarned: new Set(), unmet: [] };
   const ctx = { task, feedback: '', runDir: relPath(cwd, runDir), steps: {} };
   ui.event('run-start', { workflow: wfName, main: cfg.main, runDir, task, runId });
   saveRun(env);
-  let baseline = null;
+  // 运行前快照：项目目录 + 每个是 git 仓库的额外代码目录，结束时各生成一份本次运行的改动
+  const baselines = [];
   try {
-    const isRepo = G.isRepo(cwd);
-    if (isRepo) { G.ensureExcluded(cwd); baseline = G.snapshot(cwd, 'aiflow: 运行前'); }
+    env.dirs = uniqDirs(resolveDirs([...(wf.dirs || []), ...(inputs?.dirs || [])], cwd, ctx)).filter((d) => dirKey(d) !== dirKey(cwd));
+    const allDirs = uniqDirs([...env.dirs, ...stepDirsOf(wf.steps, ctx, cwd)]);
+    const repoRoot = (d) => { const r = G.git(d, ['rev-parse', '--show-toplevel']); return r.code === 0 ? path.resolve(r.out.trim()) : null; };
+    const seen = new Set(), names = new Set();
+    const cwdRoot = repoRoot(cwd);
+    if (cwdRoot) { G.ensureExcluded(cwd); seen.add(dirKey(cwdRoot)); baselines.push({ dir: cwd, name: '', base: G.snapshot(cwd, 'aiflow: 运行前') }); }
+    for (const d of allDirs) {
+      const root = repoRoot(d);
+      if (!root) continue;
+      // 只列这个目录下运行前已有的改动
+      env.preDirty.set(dirKey(d), G.git(d, ['status', '--porcelain', '--', '.']).out.split('\n').filter(Boolean));
+      if (seen.has(dirKey(root))) continue;   // 同一个仓库只拍一次快照
+      seen.add(dirKey(root));
+      let name = path.basename(root);
+      for (let i = 2; names.has(name.toLowerCase()); i++) name = `${path.basename(root)}-${i}`;
+      names.add(name.toLowerCase());
+      baselines.push({ dir: root, name, base: G.snapshot(root, 'aiflow: 运行前') });
+    }
+    if (env.dirs.length) ui.event('info', { level: 'info', text: `额外代码目录：${env.dirs.join('、')}` });
+    saveRun(env);
     if (inputs && (inputs.files?.length || inputs.links?.length)) {
       const r = await prepareInputs({ runDir, cwd, files: inputs.files || [], links: inputs.links || [], cfg, ui });
       env.inputs = r.items;
@@ -535,9 +631,9 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
       addArtifact(env, { title: '需求素材', file: r.indexFile, stepId: '_inputs' });
     }
     await runSteps(wf.steps, ctx, env);
-    env.status = 'done';
-    ui.event('done', { runDir });
-    return { ok: true, runDir };
+    env.status = env.unmet.length ? 'done-unmet' : 'done';
+    ui.event('done', { runDir, unmet: env.unmet.length > 0 });
+    return { ok: true, runDir, unmet: env.unmet.length > 0 };
   } catch (e) {
     env.status = env.signal?.aborted ? 'stopped' : 'failed';
     env.error = e.message;
@@ -545,17 +641,18 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     return { ok: false, runDir, error: e.message };
   } finally {
     // 本次运行带来的全部代码改动（与运行前的工作区快照对比，不含你运行前已有的改动）
-    if (baseline && !dryRun) {
+    for (const b of dryRun ? [] : baselines) {
       try {
-        const after = G.snapshot(cwd, 'aiflow: 运行后');
-        const d = G.diff(cwd, baseline, after);
+        const after = G.snapshot(b.dir, 'aiflow: 运行后');
+        const d = G.diff(b.dir, b.base, after);
         if (d.trim()) {
-          const file = path.join(runDir, 'changes.diff');
+          const tag = b.name ? `.${b.name}` : '';
+          const file = path.join(runDir, `changes${tag}.diff`);
           fs.writeFileSync(file, d);
-          fs.writeFileSync(path.join(runDir, 'changes.stat.txt'), G.diffStat(cwd, baseline, after));
-          addArtifact(env, { title: '代码变更', file, stepId: '_changes', kind: 'diff' });
+          fs.writeFileSync(path.join(runDir, `changes${tag}.stat.txt`), G.diffStat(b.dir, b.base, after));
+          addArtifact(env, { title: b.name ? `代码变更（${b.name}）` : '代码变更', file, stepId: '_changes', kind: 'diff' });
         }
-      } catch (e) { ui.event('info', { level: 'warn', text: `生成代码变更记录失败：${e.message}` }); }
+      } catch (e) { ui.event('info', { level: 'warn', text: `生成代码变更记录失败（${b.dir}）：${e.message}` }); }
     }
     env.endedAt = new Date().toISOString();
     saveRun(env);

@@ -59,7 +59,8 @@ export function createCliUi() {
         case 'tool-done':
           console.log(`${tag(d.tool)} ${d.timedOut ? c.red('超时终止') : d.ok ? c.green('完成') : c.red('失败' + (d.code != null ? ' 退出码 ' + d.code : ''))} ${c.dim((d.ms / 1000).toFixed(0) + 's' + (d.cost ? ` · $${d.cost.toFixed(4)}` : ''))}`); break;
         case 'artifact': console.log(c.green(`${pad()}📄 产出物「${d.title}」：${path.relative(process.cwd(), d.file)}`)); break;
-        case 'done': console.log(c.green(c.bold(`\n✔ 工作流完成。全部提示词/输出在 ${path.relative(process.cwd(), d.runDir)}，用 aiflow stats 查看工具表现`))); break;
+        case 'done': if (d.unmet) console.log(c.yellow('\n⚠ 有循环到最大轮数仍未满足结束条件，本次运行标记为"完成（未达标）"'));
+          console.log(c.green(c.bold(`\n✔ 工作流完成。全部提示词/输出在 ${path.relative(process.cwd(), d.runDir)}，用 aiflow stats 查看工具表现`))); break;
         case 'error': console.error(c.red(`\n✘ ${d.message}`)); break;
       }
     },

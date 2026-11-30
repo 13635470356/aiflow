@@ -77,6 +77,15 @@ Windows 上可能遇到的问题：
 - **代码变更**：和运行前的工作区对比得到的完整 diff，不包含你运行前就有的改动；只在 git 仓库里生成。
 - **需求素材**：上面的素材清单。
 
+### 代码在项目文件夹之外：代码目录
+
+项目文件夹也可以只用来存放运行记录和文档（比如一个空的工作区），真正的代码放在别的文件夹。这时把代码仓库加为**代码目录**：桌面版在“需求素材”下方点“＋ 添加目录”，命令行用 `--dir 路径`（可以重复多次），工作流里也可以写顶层或步骤级的 `dirs`。
+
+- 子 agent 仍在项目文件夹里启动，但会被授权访问这些目录：claude 和 codex 追加 `--add-dir <目录>`。其他工具没有对应参数，只会在提示词里得知目录，运行时会提示“可能无权访问”。
+- 每个后台步骤的提示词末尾会自动附上【相关代码目录】，列出这些目录和它们在运行前就有的未提交改动，避免审核时把旧改动当成本次改动。
+- 代码目录是 git 仓库时，运行前后各拍一次快照，生成 `changes.<目录名>.diff` 产出物，只包含本次运行的改动。
+- 目录不存在时，运行一开始就报错。
+
 要看某一步 agent 的输入和输出，在运行页点时间线上的那一步即可。弹窗左边是发给它的完整提示词，右边是它的输出，下方是你在这一步的回答和拍板。“记录”页能看到历次运行的同样信息，还能一键用同一个需求再跑一次。自己写工作流时，给步骤加 `"artifact": "名称"` 就会产生一个产出物。
 
 ## 前后端并行开发（git worktree 隔离）
@@ -141,7 +150,8 @@ aiflow schedule rm|enable|disable <id>
 | `aiflow wf init [名称]` | 把内置工作流复制到项目 `.aiflow\workflows\` 便于自定义 |
 | `aiflow run <工作流> --task "需求"` | 运行工作流；也可用 `--task-file 需求.md` |
 | `... --dry-run` | 只打印每步会怎么调用，不执行 |
-| `... --yes` | 所有拍板点自动通过，子 agent 提问按它的推荐处理 |
+| `... --dir 代码目录` | 项目文件夹之外、子 agent 需要读写的代码目录，可重复多次 |
+| `... --yes` | 所有拍板点自动通过，子 agent 提问按它的推荐处理；子 agent 执行失败时直接终止 |
 | `aiflow stats [--days 30]` | 各工具/角色/步骤的次数、成功率、耗时、超时、追问、费用 |
 
 拍板时的按键：`y` 通过 · `e` 手动编辑后通过 · `r` 写意见让 AI 重做 · `n` 终止。子 agent 提问时，直接输入回答；输入 `auto` 让它按自己的推荐决定。
@@ -185,7 +195,7 @@ aiflow schedule rm|enable|disable <id>
 
 一个工作流就是一个 JSON 文件：`roles` 决定谁干哪类活，`steps` 决定做什么。查找顺序为：项目 `.aiflow\workflows\` → `%USERPROFILE%\.aiflow\workflows\` → 内置。新建一个文件就多一个工作流。
 
-顶层字段：`name`、`description`、`roles`（角色 → 工具id，`@main` 表示主工具）、`askUser`（后台子 agent 是否可以向你提问，默认 true）、`steps`。
+顶层字段：`name`、`description`、`roles`（角色 → 工具id，`@main` 表示主工具）、`askUser`（后台子 agent 是否可以向你提问，默认 true）、`dirs`（额外代码目录，相对路径以项目文件夹为基准，和运行时添加的代码目录合并）、`steps`。
 
 ### 步骤类型
 
@@ -196,7 +206,7 @@ aiflow schedule rm|enable|disable <id>
 | `interactive` | `role` 或 `tool`、`prompt`，可选 `output` | 前台子 agent，你直接对话；退出后收集结果文件 |
 | `approve` | `review`：被审步骤 id | 你拍板。被审步骤必须在同一层 |
 | `write` | `from`、`to` | 把某步结果保存成文件 |
-| `loop` | `steps`、`until`，可选 `max`（默认 3） | 重复执行内层步骤，直到 `until` 为真；到上限时问你：再来一轮、接受现状继续，或终止 |
+| `loop` | `steps`、`until`，可选 `max`（默认 3） | 重复执行内层步骤，直到 `until` 为真；到上限时问你：再来一轮、接受现状继续，或终止。选“接受现状”（无人值守时自动选它）的运行会记为“完成（未达标）” |
 
 ### 通用字段
 
@@ -211,6 +221,7 @@ aiflow schedule rm|enable|disable <id>
 | `ask` | 是否允许这一步向你提问，覆盖顶层 `askUser` |
 | `maxAsks` | 最多追问几轮（默认 5），超过后让它按自己的推荐决定 |
 | `timeoutMin` | 超时分钟数，超时后杀掉整个进程树 |
+| `dirs` | 这一步额外需要访问的代码目录，和顶层 `dirs`、运行时代码目录合并 |
 | `output` | 仅 `interactive`：结果文件的通配路径，取本次会话中最新的一个；不写则要求子 agent 写入 aiflow 指定的文件 |
 | `promptAs` | 仅 `interactive`：`direct` 表示把提示词原样作为第一条消息（以 `/` 开头时自动如此） |
 
@@ -222,6 +233,10 @@ aiflow schedule rm|enable|disable <id>
 ### 模板变量
 
 `{{task}}` 需求 · `{{feedback}}` 你在拍板时写的重做意见 · `{{steps.<id>.output}}` 某步的结果 · `{{steps.<id>.outputs.<工具>}}` 并行步骤中某个工具的结果 · `{{iter}}` 循环轮次 · `{{runDir}}` 本次运行记录目录 · `{{outFile}}` interactive 步骤的结果文件路径。
+
+### 子 agent 执行失败
+
+后台子 agent 报错（比如 `API Error: 400`）、超时或没有输出时，aiflow 不会把报错当成结果交给下一步，而是问你：`r` 重试 · `c` 忽略，把这次输出当作结果继续 · `n` 终止。无人值守时直接终止本次运行。你的选择会记在 `run.json` 的 `log` 里。
 
 ### ASK 协议（后台子 agent 向你提问）
 
@@ -235,11 +250,13 @@ aiflow 会在后台步骤的提示词末尾自动加上约定：遇到拿不准�
 
 | 工具 | 后台命令 | 改代码模式追加 | 前台交互启动 |
 | --- | --- | --- | --- |
-| claude | `claude -p --output-format stream-json --verbose` ← stdin | `--permission-mode acceptEdits` | `claude "首条消息"` |
+| claude | `claude -p --output-format stream-json --verbose` ← stdin | `--permission-mode bypassPermissions` | `claude "首条消息"` |
 | codex | `codex exec --skip-git-repo-check -` ← stdin | `--full-auto` | `codex "首条消息"` |
 | agy | `agy -p "读取提示词文件"` | `--mode accept-edits` | `agy -i "首条消息"` |
 | gemini | `gemini` ← stdin | `--approval-mode auto_edit` | `gemini -i "首条消息"` |
 | opencode | `opencode run "读取提示词文件"` | — | `opencode --prompt "首条消息"` |
+
+claude 改代码时用 `bypassPermissions`：`-p` 模式下没有人点“同意”，用 `acceptEdits` 会把 git、node 等命令和工作目录外的操作全部拒绝。这个模式下 claude 可以不经确认执行任何命令（你在 Claude 设置里写的 deny 规则仍然有效），建议只在 git 仓库里使用，方便回滚。想收紧权限，可以在 `overrides` 里改 `editArgs`。
 
 qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有核实过。长提示词不会直接写在命令行里：要么走 stdin，要么写入文件后只传一句“去读这个文件”。这样可以避开 Windows 命令行 8191 字符的限制和引号转义问题。
 
@@ -255,7 +272,7 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 }
 ```
 
-可以覆盖的字段有：`args`、`interactiveArgs`、`editArgs`、`promptVia`（`stdin` / `file` / `arg`）、`stream`、`skillDirs`、`path`（手动指定可执行文件）。占位符 `{{EDIT}}` 在 edit 模式下会替换成 `editArgs`，`{{PROMPT}}` 会替换成提示词或“读文件”指令。
+可以覆盖的字段有：`args`、`interactiveArgs`、`editArgs`、`dirArgs`、`promptVia`（`stdin` / `file` / `arg`）、`stream`、`skillDirs`、`path`（手动指定可执行文件）。占位符 `{{EDIT}}` 在 edit 模式下会替换成 `editArgs`，`{{PROMPT}}` 会替换成提示词或“读文件”指令，`{{DIRS}}` 会对每个代码目录展开一次 `dirArgs`（其中 `{{DIR}}` 换成目录）。自己改 `args` 时记得保留 `{{DIRS}}`，否则这个工具拿不到代码目录的访问授权。
 
 ### 同一个 CLI 配成不同模型：custom
 
@@ -264,10 +281,11 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
   "custom": {
     "claude-opus": {
       "name": "Claude 长任务", "bins": ["claude"],
-      "args": ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose", "{{EDIT}}"],
+      "args": ["-p", "--model", "opus", "--output-format", "stream-json", "--verbose", "{{EDIT}}", "{{DIRS}}"],
       "stream": "claude-json", "promptVia": "stdin",
-      "editArgs": ["--permission-mode", "acceptEdits"],
-      "interactiveArgs": ["--model", "opus", "{{EDIT}}", "{{PROMPT}}"]
+      "editArgs": ["--permission-mode", "bypassPermissions"],
+      "dirArgs": ["--add-dir", "{{DIR}}"],
+      "interactiveArgs": ["--model", "opus", "{{EDIT}}", "{{PROMPT}}", "{{DIRS}}"]
     }
   }
 }
@@ -277,7 +295,7 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 
 ## 用运行记录和统计优化工作流
 
-每次运行都会在项目的 `.aiflow\runs\<时间>\` 下留下记录：`prompts\` 是发给每个子 agent 的完整提示词（追问重跑的文件名带 `.r1`、`.r2`），`outputs\` 是各自的结果，`run.json` 记录你的每次拍板、重做意见、回答和被跳过的步骤。所有调用还会追加到 `%USERPROFILE%\.aiflow\stats.jsonl`，供 `aiflow stats` 汇总。
+每次运行都会在项目的 `.aiflow\runs\<时间>\` 下留下记录：`prompts\` 是发给每个子 agent 的完整提示词，`outputs\` 是各自的结果。文件名是 `<步骤>.<工具>[.i<循环轮次>][.r<第几次调用>].md`：循环第 2 轮起带 `.i2`、`.i3`，同一步追问或失败重试带 `.r1`、`.r2`，所以各轮各次都不会互相覆盖。claude 还会留一份原始事件流 `*.stream.jsonl`，出现 API 报错时可以看到出错前它做了什么。`run.json` 记录你的每次拍板、重做意见、回答、失败处理、被跳过的步骤，以及未达标的循环（`unmet`）。所有调用还会追加到 `%USERPROFILE%\.aiflow\stats.jsonl`，供 `aiflow stats` 汇总。
 
 根据信号调整：
 

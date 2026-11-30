@@ -336,7 +336,7 @@ $('#settings-save').addEventListener('click', guard(async () => {
 }));
 
 // ───────── 需求素材 ─────────
-const IN = { files: [], links: [] };
+const IN = { files: [], links: [], dirs: [] };
 try { Object.assign(IN, JSON.parse(localStorage.getItem('aiflow.inputs') || '{}')); } catch { /* 忽略 */ }
 const linkLabel = (u) => (/figma\.com/.test(u) ? 'Figma' : /atlassian\.net|\/wiki\/|viewpage\.action|\/display\//.test(u) ? 'Confluence' : '链接');
 function renderInputs() {
@@ -346,7 +346,19 @@ function renderInputs() {
     h('button', { title: '移除', onclick: () => { IN.files.splice(i, 1); renderInputs(); } }, '×'))));
   IN.links.forEach((u, i) => box.append(h('span', { class: 'in-chip', title: u }, h('span', { class: 'k' }, linkLabel(u)), h('span', { class: 'n' }, u),
     h('button', { title: '移除', onclick: () => { IN.links.splice(i, 1); renderInputs(); } }, '×'))));
+  const dbox = $('#dirs-list'); dbox.innerHTML = '';
+  IN.dirs.forEach((d, i) => dbox.append(h('span', { class: 'in-chip', title: d }, h('span', { class: 'k' }, '目录'), h('span', { class: 'n' }, d),
+    h('button', { title: '移除', onclick: () => { IN.dirs.splice(i, 1); renderInputs(); } }, '×'))));
 }
+// 额外代码目录：桌面版用系统选择框，网页版手动输入路径
+$('#dirs-add').addEventListener('click', guard(async () => {
+  let d = A.desktop ? await call('os:pickFolder') : null;
+  if (!d || typeof d !== 'string') {
+    const r = await dialog({ title: '添加代码目录', text: '填写代码仓库的完整路径，例如 G:\\website\\my-frontend', input: 'D:\\code\\my-app', buttons: [{ label: '取消', value: null }, { label: '添加', value: 'ok', cls: 'primary' }] });
+    d = r?.text;
+  }
+  if (d && !IN.dirs.some((x) => x.toLowerCase() === d.toLowerCase())) { IN.dirs.push(d); renderInputs(); }
+}));
 async function addFileObjects(fileList) {
   for (const f of fileList) {
     if (f.size > 80 * 1024 * 1024) { toast(`${f.name} 超过 80MB`, true); continue; }
@@ -387,6 +399,7 @@ const JOBS = new Map();   // jobId → 任务信息（来自 job:update）
 const VIEWS = new Map();  // jobId → RunView
 let SEL = null;           // 当前查看的任务
 const statusText = { queued: '排队中', running: '运行中', waiting: '等你拍板', done: '完成', failed: '失败', stopped: '已停止' };
+const jobStatusText = (j) => (j.status === 'done' && j.unmet ? '完成（未达标）' : statusText[j.status] || j.status);
 
 // 新建任务表单
 function formCwd() { return $('#run-cwd').value.trim(); }
@@ -435,14 +448,14 @@ $('#run-start').addEventListener('click', guard(async () => {
   const cwd = formCwd();
   if (!cwd) { $('#run-cwd-pick').click(); return; }
   await call('project:use', cwd);
-  const job = await call('run:start', { cwd, file: $('#run-wf').value, task: $('#run-task').value, inputs: { files: IN.files.map((f) => f.path), links: IN.links }, dryRun: $('#run-dry').checked, autoApprove: $('#run-auto').checked });
+  const job = await call('run:start', { cwd, file: $('#run-wf').value, task: $('#run-task').value, inputs: { files: IN.files.map((f) => f.path), links: IN.links, dirs: IN.dirs }, dryRun: $('#run-dry').checked, autoApprove: $('#run-auto').checked });
   onJob(job);
   selectJob(job.id);
   toast(job.status === 'queued' ? `已加入队列：${job.queuedReason}` : '任务已开始');
 }));
 $('#run-schedule').addEventListener('click', guard(() => openScheduleEditor({
   cwd: formCwd(), workflow: $('#run-wf').value, task: $('#run-task').value,
-  inputs: { files: IN.files.map((f) => f.path), links: [...IN.links] }, approval: $('#run-auto').checked ? 'auto' : 'wait',
+  inputs: { files: IN.files.map((f) => f.path), links: [...IN.links], dirs: [...IN.dirs] }, approval: $('#run-auto').checked ? 'auto' : 'wait',
 })));
 
 // 任务列表
@@ -463,7 +476,7 @@ function renderJobs() {
   if (!list.length) box.append(h('div', { class: 'empty', style: 'padding:16px' }, '还没有任务'));
   for (const j of list) {
     box.append(h('div', { class: 'job' + (SEL === j.id ? ' sel' : ''), onclick: () => selectJob(j.id) },
-      h('div', { class: 'l1' }, h('span', { class: 'pj' }, j.project), j.source === 'schedule' ? h('span', { class: 'chip acc', title: j.scheduleName }, '⏰ 定时') : null, h('span', { class: `js ${j.status}` }, statusText[j.status] || j.status)),
+      h('div', { class: 'l1' }, h('span', { class: 'pj' }, j.project), j.source === 'schedule' ? h('span', { class: 'chip acc', title: j.scheduleName }, '⏰ 定时') : null, h('span', { class: `js ${j.status}${j.unmet ? ' unmet' : ''}` }, jobStatusText(j))),
       h('div', { class: 'tk', title: j.task }, j.task),
       h('div', { class: 'mt' }, h('span', {}, j.workflowName), j.autoApprove ? h('span', {}, '无人值守') : null, j.queuedReason && j.status === 'queued' ? h('span', {}, j.queuedReason) : null, j.error ? h('span', { style: 'color:var(--err)' }, j.error.slice(0, 60)) : null)));
   }
@@ -479,7 +492,7 @@ function renderJobHead() {
   const j = JOBS.get(SEL), box = $('#job-head'); box.innerHTML = '';
   if (!j) return;
   const live = ['running', 'waiting', 'queued'].includes(j.status);
-  box.append(...[h('span', { class: `js ${j.status}`, style: 'margin:0' }, statusText[j.status]),
+  box.append(...[h('span', { class: `js ${j.status}${j.unmet ? ' unmet' : ''}`, style: 'margin:0' }, jobStatusText(j)),
     h('div', { style: 'min-width:0;flex:1' }, h('div', { class: 't', title: j.task }, `${j.project} · ${j.task}`), h('div', { class: 'p' }, j.cwd)),
     j.runDir ? h('button', { class: 'btn small', onclick: () => call('os:openPath', j.runDir) }, '记录目录') : null,
     live ? h('button', { class: 'btn small danger', onclick: guard(async () => {
@@ -623,7 +636,7 @@ class RunView {
         p.dot.className = 'dot ' + (d.ok ? 'ok' : 'err');
         break;
       }
-      case 'done': this.allRunning('done'); this.mainLog('ok', '✔ 工作流完成'); this.activate('artifacts'); this.endTabs(); break;
+      case 'done': this.allRunning('done'); if (d.unmet) this.mainLog('warn', '⚠ 有循环到最大轮数仍未满足结束条件，本次运行标记为"完成（未达标）"'); this.mainLog('ok', '✔ 工作流完成'); this.activate('artifacts'); this.endTabs(); break;
       case 'error': this.allRunning('failed'); this.mainLog('bad', `✘ ${d.message}`); this.endTabs(); break;
     }
   }
@@ -639,7 +652,7 @@ A.on('run:event', ({ jobId, type, data }) => {
 
 // ───────── 定时任务页 ─────────
 const fmtTime = (iso) => (iso ? new Date(iso).toLocaleString() : '-');
-const schedStatus = { done: '完成', failed: '失败', stopped: '已停止', missed: '错过' };
+const schedStatus = { done: '完成', 'done-unmet': '完成（未达标）', failed: '失败', stopped: '已停止', missed: '错过' };
 async function loadSchedules() {
   const [list, log] = await Promise.all([call('sched:list'), call('sched:log')]);
   const box = $('#sched-list'); box.innerHTML = '';
@@ -677,7 +690,7 @@ $('#sched-new').addEventListener('click', () => openScheduleEditor({ cwd: S.cwd 
 async function openScheduleEditor(x = {}) {
   const st = {
     id: x.id, name: x.name || '', cwd: x.cwd || S.cwd || '', workflow: x.workflow || '', task: x.task || '',
-    inputs: { files: [...(x.inputs?.files || [])], links: [...(x.inputs?.links || [])] },
+    inputs: { files: [...(x.inputs?.files || [])], links: [...(x.inputs?.links || [])], dirs: [...(x.inputs?.dirs || [])] },
     when: x.when ? { ...x.when } : { kind: 'weekly', days: [1, 2, 3, 4, 5], time: '09:00' }, approval: x.approval || 'auto',
   };
   const name = h('input', { type: 'text', value: st.name, placeholder: '例如：每天早上自动修复 lint 问题' });
@@ -685,6 +698,7 @@ async function openScheduleEditor(x = {}) {
   const wfSel = h('select', {});
   const task = h('textarea', { rows: 3, placeholder: '需求，写法和手动运行一样' }); task.value = st.task;
   const links = h('textarea', { rows: 2, placeholder: '需求链接，每行一个（可选）' }); links.value = st.inputs.links.join('\n');
+  const dirs = h('textarea', { rows: 2, placeholder: '代码目录，每行一个（可选：项目文件夹之外需要读写的代码仓库）' }); dirs.value = st.inputs.dirs.join('\n');
   const filesBox = h('div', { class: 'inputs-list' });
   const renderFiles = () => { filesBox.innerHTML = ''; st.inputs.files.forEach((f, i) => filesBox.append(h('span', { class: 'in-chip', title: f }, h('span', { class: 'k' }, '文件'), h('span', { class: 'n' }, baseName(f)), h('button', { onclick: () => { st.inputs.files.splice(i, 1); renderFiles(); } }, '×')))); };
   renderFiles();
@@ -750,12 +764,13 @@ async function openScheduleEditor(x = {}) {
         h('label', { class: 'field grow' }, h('span', {}, '工作流'), wfSel)),
       h('label', { class: 'field' }, h('span', {}, '需求'), task),
       h('div', { class: 'field' }, h('span', {}, '需求素材（可选）'), filesBox, h('div', { class: 'inputs-actions' }, A.desktop ? h('button', { class: 'btn small', onclick: guard(async () => { const ps = await call('os:pickFiles'); if (Array.isArray(ps)) { st.inputs.files.push(...ps); renderFiles(); } }) }, '＋ 添加文件') : h('small', { style: 'color:var(--text-3)' }, '网页模式请在"任务"页添加文件后点"设为定时任务…"')), links),
+      h('label', { class: 'field' }, h('span', {}, '代码目录（可选）'), dirs),
       h('div', { class: 'field' }, h('span', {}, '什么时候执行'), kindSeg, whenBox, preview),
       h('div', { class: 'field' }, h('span', {}, '拍板方式'), approval),
     ],
     footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), h('button', { class: 'btn primary', onclick: guard(async () => {
       const saved = await call('sched:save', { id: st.id, name: name.value.trim(), cwd: cwd.value.trim(), workflow: wfSel.value, task: task.value.trim(),
-        inputs: { files: st.inputs.files, links: links.value.split(/\s+/).filter(Boolean) }, when: st.when, approval: st.approval, enabled: x.enabled ?? true });
+        inputs: { files: st.inputs.files, links: links.value.split(/\s+/).filter(Boolean), dirs: dirs.value.split('\n').map((x) => x.trim()).filter(Boolean) }, when: st.when, approval: st.approval, enabled: x.enabled ?? true });
       m.close();
       toast(`已保存，下次执行：${fmtTime(saved.nextRun)}`);
       go('schedules');
@@ -828,7 +843,7 @@ async function openStepDetail(view, stepId, title) {
 
 // 记录页
 const HS = { list: [], cur: null };
-const statusLabel = { done: '完成', failed: '失败', stopped: '已停止', running: '运行中' };
+const statusLabel = { done: '完成', 'done-unmet': '完成（未达标）', failed: '失败', stopped: '已停止', running: '运行中' };
 async function loadHistory() {
   const box = $('#history-list'); box.innerHTML = '';
   if (!S.cwd) { box.append(h('div', { class: 'empty' }, '先选择项目文件夹')); return; }
