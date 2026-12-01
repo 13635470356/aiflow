@@ -116,9 +116,23 @@
       "id": "review-loop",
       "title": "审核 / 修复循环",
       "type": "loop",
-      "max": 3,
+      "max": 4,
       "until": "has('review', 'VERDICT: PASS')",
       "steps": [
+        { "id": "gate-review", "title": "你确认要修哪些", "type": "approve", "review": "review", "when": "has('review', 'VERDICT: FAIL')" },
+        {
+          "id": "fix",
+          "title": "按审核意见修复",
+          "type": "agent",
+          "role": "main",
+          "mode": "edit",
+          "timeoutMin": 180,
+          "when": "has('review', 'VERDICT: FAIL')",
+          "prompt": [
+            "以下是经需求方确认的审核意见，逐条修复【必须修复】和【建议修改】，完成后列出每条的处理结果：",
+            "{{steps.review.output}}"
+          ]
+        },
         {
           "id": "review",
           "title": "代码检查",
@@ -130,22 +144,9 @@
             "你是严格的代码审核者。对照 docs/aiflow/SPEC.md（需求定稿）和 docs/aiflow/PLAN.md（实施方案），审核当前工作区的全部改动（用 git status 和 git diff 查看，注意新文件）。不要修改任何文件。",
             "重点：需求和验收标准是否全部覆盖、前后端接口是否一致、参数/配置/默认值、边界与错误处理、安全、明显 bug。",
             "按【必须修复】【建议修改】【可忽略】三级列出问题，每条给出文件位置和修改建议。",
+            "只把你能从代码本身确认的问题判为 FAIL；需要真实接口数据、浏览器实操、运行环境或测试数据才能确认、本次无法验证的事项，单独列在【无法验证的风险】里，只作提示，不影响结论。",
             "最后一行必须是 VERDICT: PASS（没有必须修复的问题）或 VERDICT: FAIL。",
             "需求方补充意见（为空则忽略）：{{feedback}}"
-          ]
-        },
-        { "id": "gate-review", "title": "你确认要修哪些", "type": "approve", "review": "review", "when": "has('review', 'VERDICT: FAIL')" },
-        {
-          "id": "fix",
-          "title": "按审核意见修复",
-          "type": "agent",
-          "role": "main",
-          "mode": "edit",
-          "timeoutMin": 180,
-          "when": "has('review', 'VERDICT: FAIL')",
-          "prompt": [
-            "以下是经需求方确认的审核意见（第 {{iter}} 轮），逐条修复【必须修复】和【建议修改】，完成后列出每条的处理结果：",
-            "{{steps.review.output}}"
           ]
         }
       ]
