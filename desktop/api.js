@@ -8,7 +8,7 @@ import {
   saveWorkflow, deleteWorkflow, HOME_DIR, BUILTIN_WF_DIR,
 } from '../src/config.js';
 import { detectAll } from '../src/detect.js';
-import { resolveTool } from '../src/runner.js';
+import { resolveTool, planResume } from '../src/runner.js';
 import { computeStats } from '../src/stats.js';
 import { inspectSkills } from '../src/skills.js';
 import { runInNewConsole } from '../src/proc.js';
@@ -19,6 +19,15 @@ import * as S from '../src/schedule.js';
 export function createApi({ send, platform = {}, scheduler = true, owner = 'desktop' }) {
   const pending = new Map(); // 请求 id → { resolve, reject, jobId }
   let seq = 0;
+  // 运行记录用的工作流：优先记录里的文件路径，没有再按名称查找
+  const runWorkflowRef = (dir) => {
+    const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
+    return r.workflowFile && fs.existsSync(r.workflowFile) ? r.workflowFile : r.workflow;
+  };
+  // Windows 路径不区分大小写
+  const samePath = (a, b) => { const n = (p) => path.resolve(p).replace(/[\\/]+$/, ''); return process.platform === 'win32' ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b); };
+  // 这条运行记录是哪个定时任务跑出来的
+  const scheduleOfRun = (dir) => S.loadSchedules().find((x) => (x.history || []).some((y) => y.runDir && samePath(y.runDir, dir)));
 
   const wait = (id, jobId) => new Promise((resolve, reject) => pending.set(id, { resolve, reject, jobId }));
   const jobTag = (job) => ({ jobId: job.id, project: path.basename(job.cwd), cwd: job.cwd, task: job.task.slice(0, 80) });
@@ -177,6 +186,16 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
       return { ...r, dir };
     },
+    // 继续执行前的预览：从哪一步继续、失败步骤有没有可采用的输出、原来的拍板方式
+    'runs:resumeInfo': (cwd, id) => {
+      const dir = path.join(cwd, '.aiflow', 'runs', path.basename(id));
+      const wf = loadWorkflow(cwd, runWorkflowRef(dir));
+      const p = planResume(dir, wf);
+      // 旧记录没存拍板方式：如果是定时任务跑出来的，按定时任务的设置
+      const sched = scheduleOfRun(dir);
+      const autoApprove = p.run.autoApprove ?? (sched ? sched.approval !== 'wait' : false);
+      return { step: p.step, index: p.index, total: wf.steps.length, adopt: p.adopt, autoApprove };
+    },
     'os:pickFolder': async () => (platform.pickFolder ? platform.pickFolder() : { unsupported: true }),
     'os:openPath': async (p) => { await platform.openPath?.(p); return true; },
     'os:showItem': (p) => { platform.showItem?.(p); return true; },
@@ -193,6 +212,17 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     'jobs:list': () => jobs.list(),
     'jobs:pending': () => [...pending.keys()],
     'run:start': ({ cwd, file, task, inputs, dryRun, autoApprove }) => jobs.start({ cwd, workflow: file, task, inputs, dryRun: !!dryRun, autoApprove: !!autoApprove }),
+    'run:resume': ({ cwd, runId, adopt, autoApprove }) => {
+      const id = path.basename(runId);
+      const dir = path.join(cwd, '.aiflow', 'runs', id);
+      if (jobs.list().some((j) => ['queued', 'running', 'waiting'].includes(j.status)
+        && ((j.runDir && samePath(j.runDir, dir)) || (j.resume?.runId === id && samePath(j.cwd, cwd))))) throw new Error('这条记录已在运行或排队');
+      const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
+      // 定时任务跑出来的记录：续跑结果也记进该定时任务的历史
+      const sched = scheduleOfRun(dir);
+      return jobs.start({ cwd, workflow: runWorkflowRef(dir), task: r.task, inputs: null, autoApprove: !!autoApprove, resume: { runId: id, adopt: !!adopt },
+        ...(sched ? { source: 'schedule', scheduleId: sched.id, scheduleName: sched.name } : {}) });
+    },
     'run:stop': (jobId) => {
       for (const [id, p] of pending) if (p.jobId === jobId) { pending.delete(id); p.reject(new Error('已停止')); send('ui:cancel', { id }); }
       return jobs.stop(jobId);

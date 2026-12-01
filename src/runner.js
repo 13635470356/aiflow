@@ -133,6 +133,9 @@ function saveRun(env) {
       dirs: env.dirs, unmet: env.unmet?.length ? env.unmet : undefined,
       startedAt: env.startedAt, endedAt: env.endedAt, status: env.status, error: env.error,
       calls: env.calls, artifacts: env.artifacts, log: env.log,
+      // 以下供"继续执行"恢复现场：下一个要跑的顶层步骤、步骤结果、运行前快照、运行前已有的改动
+      autoApprove: env.autoApprove, next: env.next, ctx: env.ctx, baselines: env.baselines, pid: process.pid,
+      preDirty: env.preDirty.size ? Object.fromEntries(env.preDirty) : undefined,
     }, null, 2));
   } catch { /* 忽略 */ }
 }
@@ -194,7 +197,7 @@ async function callOnce(toolId, prompt, env, info) {
   const exe = cfg.detected[toolId]?.path;
   if (!def || !exe) throw new Error(`工具 ${toolId} 不可用，先检测工具`);
   // 文件名带上 loop 轮次和本步第几次调用，避免后一轮覆盖前一轮
-  const base = `${info.stepId}.${toolId}${info.iterTag || ''}${info.round ? '.r' + info.round : ''}${info.retry ? '.retry' + info.retry : ''}`;
+  const base = `${info.stepId}.${toolId}${info.iterTag || ''}${env.fileTag}${info.round ? '.r' + info.round : ''}${info.retry ? '.retry' + info.retry : ''}`;
   const promptFile = path.join(runDir, 'prompts', `${base}.md`);   // 记录用
   fs.mkdirSync(path.dirname(promptFile), { recursive: true });
   fs.writeFileSync(promptFile, prompt);
@@ -316,7 +319,7 @@ async function runInteractiveStep(step, ctx, env) {
   const def = toolDef(cfg, toolId);
   const exe = cfg.detected[toolId]?.path;
   if (!def?.interactiveArgs) throw new Error(`${toolId} 未配置 interactiveArgs`);
-  const tag = iterTag(ctx);
+  const tag = iterTag(ctx) + env.fileTag;
   const outFile = path.join(runDir, 'outputs', `${step.id}.${toolId}${tag}.md`);
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
   const outRel = relPath(cwd, outFile);
@@ -388,7 +391,8 @@ async function runIsolatedGroup(step, ctx, env, depth) {
   }
   G.ensureExcluded(env.cwd);
   const base = G.snapshot(env.cwd, `aiflow: ${step.id} 的起点`);
-  const runTag = path.basename(env.runDir);
+  // 续跑时带上 .c<N>，避免和上次保留下来的 worktree/分支重名
+  const runTag = path.basename(env.runDir) + env.fileTag;
   const wtRoot = path.join(env.cwd, '.aiflow', 'worktrees', runTag);
   const keep = [];
   try {
@@ -430,7 +434,7 @@ async function runIsolatedGroup(step, ctx, env, depth) {
       if (m.ok) { ui.event('info', { level: 'ok', text: `已合并 ${l.step.title || l.step.id}` }); continue; }
       await resolveConflicts(step, l, m.conflicts, mergeDir, ctx, env);
     }
-    const patch = path.join(env.runDir, `${step.id}.patch`);
+    const patch = path.join(env.runDir, `${step.id}${env.fileTag}.patch`);
     fs.writeFileSync(patch, G.diff(env.cwd, base, G.head(mergeDir)));
     const stat = G.diffStat(env.cwd, base, G.head(mergeDir));
     const ap = G.applyPatch(env.cwd, patch);
@@ -480,9 +484,11 @@ async function resolveConflicts(step, lane, conflicts, mergeDir, ctx, env) {
 }
 
 // ───────── 步骤执行 ─────────
-async function runSteps(steps, ctx, env, depth = 0) {
-  for (let i = 0; i < steps.length; i++) {
+async function runSteps(steps, ctx, env, depth = 0, start = 0) {
+  for (let i = start; i < steps.length; i++) {
     if (env.signal?.aborted) throw new Error('已停止');
+    // 记下正在跑的顶层步骤：失败后"继续执行"从这里开始
+    if (depth === 0) { env.next = steps[i].id; saveRun(env); }
     const r = await runOne(steps[i], ctx, env, depth, false, steps);
     if (r?.jump != null) i = r.jump - 1;
   }
@@ -533,7 +539,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     if (res.decision === 'e') {
       const edited = res.content ?? fs.readFileSync(file, 'utf8');
       fs.writeFileSync(file, edited);
-      ctx.steps[step.review].output = edited;
+      (ctx.steps[step.review] ||= { outputs: {} }).output = edited;
       const target = siblings?.find((s) => s.id === step.review);
       if (target) artifactFromOutput(env, target, edited);
       ui.event('info', { level: 'ok', text: '已采用你修改后的版本' });
@@ -586,51 +592,160 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
   done();
 }
 
+// ───────── 继续执行（从失败/停止的运行记录恢复） ─────────
+/** 旧记录没有保存 next：按 log 里顶层步骤的完成/跳过/退回重做顺序推算 */
+function legacyNext(run, wf) {
+  const ids = wf.steps.map((s) => s.id);
+  let next = 0;
+  for (const l of run.log || []) {
+    const k = ids.indexOf(l.step);
+    if (k < 0) continue;
+    if (l.decision === 'redo') { const back = ids.indexOf(wf.steps[k].review); if (back >= 0) next = back; }
+    else if (l.skipped || (!l.tool && !l.decision)) next = k + 1;
+  }
+  return next;
+}
+
+/** 旧记录没有保存 ctx：用每步成功调用的输出重建（拍板时手改过的内容取不回） */
+function legacyCtx(run, runDir) {
+  const steps = {};
+  // 失败后你选了"忽略，把这次输出当作结果继续"的调用也算结果
+  const ignored = new Set((run.log || []).filter((l) => l.failed && l.decision === 'c').map((l) => `${l.step}|${l.tool}`));
+  for (const c of run.calls || []) {
+    if (!(c.ok || ignored.has(`${c.stepId}|${c.tool}`)) || !c.outFile || !fs.existsSync(c.outFile)) continue;
+    (steps[c.stepId] ||= { outputs: {} }).outputs[c.tool] = fs.readFileSync(c.outFile, 'utf8');
+  }
+  for (const s of Object.values(steps)) {
+    const tools = Object.keys(s.outputs);
+    s.output = tools.length === 1 ? s.outputs[tools[0]] : tools.map((t) => `### 来自 ${t} 的结果\n\n${s.outputs[t]}`).join('\n\n---\n\n');
+  }
+  const cwd = path.resolve(runDir, '..', '..', '..');
+  const index = path.join(runDir, 'inputs', 'INDEX.md');
+  const task = fs.existsSync(index) ? `${run.task}\n\n【需求素材】需求方提供了素材，请先阅读清单 ${relPath(cwd, index)}。原型图、设计稿要仔细看，界面以设计稿为准。` : run.task;
+  return { task, feedback: '', runDir: relPath(cwd, runDir), steps };
+}
+
+/** 进程是否还活着（没有记录 pid 的旧记录视为不在） */
+function pidAlive(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+/**
+ * 分析一条运行记录能否继续执行。返回 { run, index, step, ctx, adopt }
+ * index：从第几个顶层步骤继续；adopt：失败步骤留下的输出（单工具 agent 步骤才有），可直接采用
+ */
+export function planResume(runDir, wf) {
+  const run = JSON.parse(fs.readFileSync(path.join(runDir, 'run.json'), 'utf8'));
+  // 状态停在"运行中"但写记录的进程已经不在了（如直接关掉了程序），也允许继续
+  const stale = run.status === 'running' && !pidAlive(run.pid);
+  if (!['failed', 'stopped'].includes(run.status) && !stale) throw new Error(`这条记录的状态是"${run.status}"，只有失败、已停止或已中断的运行可以继续执行`);
+  if (run.next == null && !run.calls?.length) throw new Error('这次运行还没开始执行步骤就结束了，请用这个需求重新运行');
+  const index = run.next != null ? wf.steps.findIndex((s) => s.id === run.next) : legacyNext(run, wf);
+  if (index < 0 || index >= wf.steps.length) throw new Error(`工作流里找不到步骤 ${run.next}，工作流可能已被修改，无法继续`);
+  const ctx = run.ctx ? { ...run.ctx } : legacyCtx(run, runDir);
+  // 在循环里失败时 ctx 还带着轮次，续跑会从整个循环第 1 轮开始
+  delete ctx.iter; delete ctx.iterPath;
+  const s = wf.steps[index];
+  let adopt = null;
+  if ((s.type || 'agent') === 'agent') {
+    // 只看这一步最后一次调用：被停止的调用没有输出就不提供采用；提问（[[ASK]]）不算结果
+    const c = (run.calls || []).findLast((x) => x.stepId === s.id);
+    const text = c?.outFile && fs.existsSync(c.outFile) ? fs.readFileSync(c.outFile, 'utf8').trim() : '';
+    if (text && !/\[\[ASK\]\]/.test(text)) adopt = { tool: c.tool, file: c.outFile, timedOut: !!c.timedOut };
+  }
+  return { run, index, step: { id: s.id, title: s.title || s.id, type: s.type || 'agent' }, ctx, adopt };
+}
+
+/** 运行前快照：项目目录 + 每个是 git 仓库的额外代码目录，结束时各生成一份本次运行的改动 */
+function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {}) {
+  const { cwd } = env;
+  const baselines = [];
+  const allDirs = uniqDirs([...env.dirs, ...stepDirsOf(wf.steps, ctx, cwd)]);
+  const repoRoot = (d) => { const r = G.git(d, ['rev-parse', '--show-toplevel']); return r.code === 0 ? path.resolve(r.out.trim()) : null; };
+  const seen = new Set(), names = new Set();
+  const cwdRoot = repoRoot(cwd);
+  if (cwdRoot) { G.ensureExcluded(cwd); seen.add(dirKey(cwdRoot)); baselines.push({ dir: cwd, name: '', base: G.snapshot(cwd, 'aiflow: 运行前'), partial }); }
+  for (const d of allDirs) {
+    const root = repoRoot(d);
+    if (!root) continue;
+    // 只列这个目录下运行前已有的改动
+    if (recordDirty) env.preDirty.set(dirKey(d), G.git(d, ['status', '--porcelain', '--', '.']).out.split('\n').filter(Boolean));
+    if (seen.has(dirKey(root))) continue;   // 同一个仓库只拍一次快照
+    seen.add(dirKey(root));
+    let name = path.basename(root);
+    for (let i = 2; names.has(name.toLowerCase()); i++) name = `${path.basename(root)}-${i}`;
+    names.add(name.toLowerCase());
+    baselines.push({ dir: root, name, base: G.snapshot(root, 'aiflow: 运行前'), partial });
+  }
+  return baselines;
+}
+
 /**
  * 运行工作流。返回 { ok, runDir, error? }
  * inputs: { files: [路径], links: [网址] } 需求素材，会整理到 runDir/inputs 并附在需求后面
+ * resume: { runId, adopt } 继续执行一条失败/停止的运行记录（写回原记录目录）；adopt 表示采用失败步骤已有的输出，从下一步继续
  */
-export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = false, autoApprove = false, signal, cli = false }) {
+export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = false, autoApprove = false, signal, cli = false, resume = null }) {
   if (!cfg.main) throw new Error('还没设置主工具');
-  const runId = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const runId = resume ? path.basename(resume.runId) : new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const runDir = path.join(cwd, '.aiflow', 'runs', runId);
+  const plan = resume ? planResume(runDir, wf) : null;
   fs.mkdirSync(runDir, { recursive: true });
   const wfName = wf.name || path.basename(wf.__file || 'wf', '.json');
   const env = { wf, wfName, cfg, cwd, rootCwd: cwd, runDir, dryRun, autoApprove, signal, cli, ui, task, inputs: [], log: [], calls: [], artifacts: [], askQ: { p: Promise.resolve() }, startedAt: new Date().toISOString(), status: 'running',
-    dirs: [], preDirty: new Map(), dirWarned: new Set(), unmet: [] };
-  const ctx = { task, feedback: '', runDir: relPath(cwd, runDir), steps: {} };
-  ui.event('run-start', { workflow: wfName, main: cfg.main, runDir, task, runId });
+    dirs: [], preDirty: new Map(), dirWarned: new Set(), unmet: [], fileTag: '', baselines: [] };
+  const ctx = plan ? plan.ctx : { task, feedback: '', runDir: relPath(cwd, runDir), steps: {} };
+  env.ctx = ctx;
+  if (plan) {
+    const r = plan.run;
+    Object.assign(env, { task: r.task, startedAt: r.startedAt, inputs: r.inputs || [], log: r.log || [], calls: r.calls || [], artifacts: r.artifacts || [],
+      dirs: r.dirs || [], unmet: r.unmet || [], preDirty: new Map(Object.entries(r.preDirty || {})),
+      // 先沿用原值，续跑在进入步骤前就失败时也不会把它们弄丢
+      next: plan.step.id, baselines: r.baselines || [] });
+    // 续跑产生的提示词/输出文件带 .c<第几次续跑>，不覆盖原来的
+    env.fileTag = `.c${env.log.filter((l) => l.resumed).length + 1}`;
+    env.log.push({ resumed: true, from: plan.step.id, adopted: !!resume.adopt, autoApprove, at: new Date().toISOString() });
+  }
+  ui.event('run-start', { workflow: wfName, main: cfg.main, runDir, task: env.task, runId, resumed: !!plan });
   saveRun(env);
-  // 运行前快照：项目目录 + 每个是 git 仓库的额外代码目录，结束时各生成一份本次运行的改动
-  const baselines = [];
   try {
-    env.dirs = uniqDirs(resolveDirs([...(wf.dirs || []), ...(inputs?.dirs || [])], cwd, ctx)).filter((d) => dirKey(d) !== dirKey(cwd));
-    const allDirs = uniqDirs([...env.dirs, ...stepDirsOf(wf.steps, ctx, cwd)]);
-    const repoRoot = (d) => { const r = G.git(d, ['rev-parse', '--show-toplevel']); return r.code === 0 ? path.resolve(r.out.trim()) : null; };
-    const seen = new Set(), names = new Set();
-    const cwdRoot = repoRoot(cwd);
-    if (cwdRoot) { G.ensureExcluded(cwd); seen.add(dirKey(cwdRoot)); baselines.push({ dir: cwd, name: '', base: G.snapshot(cwd, 'aiflow: 运行前') }); }
-    for (const d of allDirs) {
-      const root = repoRoot(d);
-      if (!root) continue;
-      // 只列这个目录下运行前已有的改动
-      env.preDirty.set(dirKey(d), G.git(d, ['status', '--porcelain', '--', '.']).out.split('\n').filter(Boolean));
-      if (seen.has(dirKey(root))) continue;   // 同一个仓库只拍一次快照
-      seen.add(dirKey(root));
-      let name = path.basename(root);
-      for (let i = 2; names.has(name.toLowerCase()); i++) name = `${path.basename(root)}-${i}`;
-      names.add(name.toLowerCase());
-      baselines.push({ dir: root, name, base: G.snapshot(root, 'aiflow: 运行前') });
+    if (plan) {
+      // 沿用最初的运行前快照，代码变更覆盖整个过程；快照已不存在（旧记录或被 git gc 清掉）的仓库只能从现在开始记，另存一份
+      const old = plan.run.baselines || [];
+      const alive = (b) => G.git(b.dir, ['cat-file', '-e', `${b.base}^{commit}`]).code === 0;
+      if (!old.length) {
+        env.baselines = takeBaselines(env, wf, ctx, { recordDirty: false, partial: true });
+        ui.event('info', { level: 'warn', text: '这条记录没有保存运行前快照，代码变更只记录继续执行这部分，另存为 changes*.resumed.diff' });
+      } else {
+        env.baselines = old.map((b) => (alive(b) ? b : { ...b, base: G.snapshot(b.dir, 'aiflow: 运行前'), partial: true }));
+        for (const b of env.baselines.filter((x) => x.partial)) ui.event('info', { level: 'warn', text: `${b.dir} 的运行前快照已不存在，代码变更只记录继续执行这部分` });
+      }
+      ui.event('info', { level: 'info', text: `从第 ${plan.index + 1} 步"${plan.step.title}"继续执行（共 ${wf.steps.length} 步）` });
+    } else {
+      env.dirs = uniqDirs(resolveDirs([...(wf.dirs || []), ...(inputs?.dirs || [])], cwd, ctx)).filter((d) => dirKey(d) !== dirKey(cwd));
+      env.baselines = takeBaselines(env, wf, ctx);
     }
     if (env.dirs.length) ui.event('info', { level: 'info', text: `额外代码目录：${env.dirs.join('、')}` });
     saveRun(env);
-    if (inputs && (inputs.files?.length || inputs.links?.length)) {
+    if (!plan && inputs && (inputs.files?.length || inputs.links?.length)) {
       const r = await prepareInputs({ runDir, cwd, files: inputs.files || [], links: inputs.links || [], cfg, ui });
       env.inputs = r.items;
       ctx.task = `${task}\n\n${r.section}`;
       addArtifact(env, { title: '需求素材', file: r.indexFile, stepId: '_inputs' });
     }
-    await runSteps(wf.steps, ctx, env);
+    let start = plan?.index ?? 0;
+    if (plan && resume.adopt) {
+      if (!plan.adopt) throw new Error(`步骤"${plan.step.title}"没有可采用的输出`);
+      const step = wf.steps[start];
+      const out = fs.readFileSync(plan.adopt.file, 'utf8').trim();
+      ctx.steps[step.id] = { output: out, outputs: { [plan.adopt.tool]: out } };
+      artifactFromOutput(env, step, out);
+      env.log.push({ step: step.id, adopted: true, at: new Date().toISOString() });
+      ui.event('info', { level: 'ok', text: `已采用步骤"${plan.step.title}"之前的输出，从下一步继续` });
+      start++;
+    }
+    await runSteps(wf.steps, ctx, env, 0, start);
     env.status = env.unmet.length ? 'done-unmet' : 'done';
     ui.event('done', { runDir, unmet: env.unmet.length > 0 });
     return { ok: true, runDir, unmet: env.unmet.length > 0 };
@@ -641,16 +756,17 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     return { ok: false, runDir, error: e.message };
   } finally {
     // 本次运行带来的全部代码改动（与运行前的工作区快照对比，不含你运行前已有的改动）
-    for (const b of dryRun ? [] : baselines) {
+    for (const b of dryRun ? [] : env.baselines) {
       try {
         const after = G.snapshot(b.dir, 'aiflow: 运行后');
         const d = G.diff(b.dir, b.base, after);
         if (d.trim()) {
-          const tag = b.name ? `.${b.name}` : '';
+          const tag = `${b.name ? `.${b.name}` : ''}${b.partial ? '.resumed' : ''}`;
           const file = path.join(runDir, `changes${tag}.diff`);
           fs.writeFileSync(file, d);
           fs.writeFileSync(path.join(runDir, `changes${tag}.stat.txt`), G.diffStat(b.dir, b.base, after));
-          addArtifact(env, { title: b.name ? `代码变更（${b.name}）` : '代码变更', file, stepId: '_changes', kind: 'diff' });
+          const label = [b.partial ? '继续执行部分' : '', b.name].filter(Boolean).join(' · ');
+          addArtifact(env, { title: label ? `代码变更（${label}）` : '代码变更', file, stepId: '_changes', kind: 'diff' });
         }
       } catch (e) { ui.event('info', { level: 'warn', text: `生成代码变更记录失败（${b.dir}）：${e.message}` }); }
     }

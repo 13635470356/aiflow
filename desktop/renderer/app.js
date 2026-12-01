@@ -868,6 +868,8 @@ async function openRun(id) {
   box.append(
     h('div', { class: 'row between' }, h('h2', {}, '运行详情', h('span', { class: `st-badge ${run.status}` }, statusLabel[run.status] || run.status)),
       h('div', { class: 'wf-actions' }, h('button', { class: 'btn', onclick: () => call('os:openPath', run.dir) }, '打开记录目录'),
+        // "运行中"可能是程序被直接关掉后留下的，能否继续由后端判断
+        ['failed', 'stopped', 'running'].includes(run.status) ? h('button', { class: 'btn primary', onclick: guard(() => openResume(run)) }, '继续执行') : null,
         h('button', { class: 'btn', onclick: () => { $('#run-task').value = run.task; localStorage.setItem('aiflow.task', run.task); $('#run-cwd').value = S.cwd; go('run'); } }, '用这个需求再跑一次'))),
     h('div', { class: 'kv' }, h('div', {}, '工作流'), h('div', {}, run.workflow), h('div', {}, '开始'), h('div', {}, run.startedAt ? new Date(run.startedAt).toLocaleString() : '-'),
       h('div', {}, '结束'), h('div', {}, run.endedAt ? new Date(run.endedAt).toLocaleString() : '-'), run.error ? h('div', {}, '错误') : null, run.error ? h('div', { style: 'color:var(--err)' }, run.error) : null),
@@ -875,6 +877,39 @@ async function openRun(id) {
     h('div', {}, h('div', { class: 'section-t' }, `成果（${run.artifacts.length}）`), h('div', { class: 'arts' }, run.artifacts.length ? run.artifacts.map(artifactCard) : h('div', { class: 'empty', style: 'padding:12px' }, '没有产出物'))),
     h('div', {}, h('div', { class: 'row between', style: 'margin-bottom:8px' }, h('div', { class: 'section-t', style: 'margin:0' }, `每一步的输入和输出（${run.calls.length} 次调用）`), stepSel), callsBox));
   renderCalls();
+}
+/** 继续执行失败/停止的运行：选择失败步骤重跑还是采用已有输出，以及拍板方式 */
+async function openResume(run) {
+  const cwd = S.cwd;
+  const info = await call('runs:resumeInfo', cwd, run.id);
+  const st = { adopt: false, auto: !!info.autoApprove };
+  const radios = (items, key) => {
+    const box = h('div', { class: 'radio' });
+    const render = () => {
+      box.innerHTML = '';
+      for (const [v, t, d] of items) box.append(h('label', { class: st[key] === v ? 'on' : '', onclick: () => { st[key] = v; render(); } }, h('input', { type: 'radio', name: key, checked: st[key] === v }), h('div', {}, h('b', {}, t), h('small', {}, d))));
+    };
+    render();
+    return box;
+  };
+  const stepName = `第 ${info.index + 1}/${info.total} 步"${info.step.title}"`;
+  const adoptBox = info.adopt ? [h('div', { class: 'section-t' }, '失败的这一步'), radios([
+    [false, '重新执行这一步', `从${stepName}开始重新执行。`],
+    [true, '采用它已有的输出，从下一步继续', `${info.adopt.tool} 留下了输出${info.adopt.timedOut ? '（被判超时，但可能已经做完）' : ''}，先看一眼再决定。`],
+  ], 'adopt'), h('button', { class: 'link', onclick: () => viewFile(info.adopt.file, `${info.step.title} 的输出`) }, '查看它已有的输出')] : [];
+  const m = openModal({
+    title: '继续执行', wide: true,
+    body: [h('p', { class: 'hint' }, `从${stepName}继续，之前完成的步骤及其结果保留；在循环里失败时整个循环从第 1 轮开始。结果续写到这条记录里。`),
+      ...adoptBox,
+      h('div', { class: 'section-t' }, '拍板方式'), radios([[true, '无人值守', '自动通过拍板，子 agent 的问题按它的推荐处理，失败直接终止。'], [false, '等我拍板', '遇到拍板、提问和失败时弹窗等你处理。']], 'auto')],
+    footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'),
+      h('button', { class: 'btn primary', onclick: guard(async () => {
+        const job = await call('run:resume', { cwd, runId: run.id, adopt: st.adopt, autoApprove: st.auto });
+        m.close();
+        onJob(job); go('run'); selectJob(job.id);
+        toast(job.status === 'queued' ? `已加入队列：${job.queuedReason}` : '已继续执行');
+      }) }, '继续执行')],
+  });
 }
 $('#history-refresh').addEventListener('click', guard(loadHistory));
 
