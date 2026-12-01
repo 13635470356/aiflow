@@ -38,6 +38,24 @@
       ]
     },
     {
+      "id": "req-review",
+      "title": "Codex 需求审核",
+      "type": "agent",
+      "role": "reviewer",
+      "ask": false,
+      "artifact": "需求审核意见",
+      "prompt": [
+        "你是严格的需求审核者。下面是需求、访谈纪要，以及两个不同 AI 对同一需求的独立分析。请结合当前项目代码审核这两份分析，不要修改任何文件。",
+        "重点：需求是否被理解偏、功能点/页面/接口是否遗漏、两份分析的分歧哪边更对、与现有代码和数据是否冲突、边界与异常场景、无法验收的模糊表述。",
+        "按【必须澄清/修正】【建议补充】两级列出，每条写清依据和建议的结论。",
+        "",
+        "需求：{{task}}",
+        "访谈纪要：{{steps.interview.output}}",
+        "两份分析：",
+        "{{steps.understand.output}}"
+      ]
+    },
+    {
       "id": "spec",
       "title": "需求定稿",
       "type": "agent",
@@ -51,6 +69,9 @@
         "访谈纪要：{{steps.interview.output}}",
         "两份分析：",
         "{{steps.understand.output}}",
+        "",
+        "Codex 的需求审核意见（逐条核实，采纳合理的，不采纳的在交叉验证部分说明理由）：",
+        "{{steps.req-review.output}}",
         "",
         "需求方对上一版的修改意见（为空则忽略）：{{feedback}}"
       ]
@@ -107,7 +128,7 @@
           "title": "后端 / 核心实现",
           "role": "longTask",
           "mode": "edit",
-          "timeoutMin": 90,
+          "timeoutMin": 360,
           "prompt": [
             "严格按照 docs/aiflow/PLAN.md 完成【后端/核心逻辑】的编码，需求细节见 docs/aiflow/SPEC.md。",
             "前端由另一位工程师同时开发，你看不到他的代码：严格按方案里的接口定义实现，不要修改前端文件。",
@@ -122,7 +143,7 @@
           "title": "前端实现",
           "role": "frontend",
           "mode": "edit",
-          "timeoutMin": 60,
+          "timeoutMin": 240,
           "when": "!has('plan', '无前端改动')",
           "prompt": [
             "严格按照 docs/aiflow/PLAN.md 完成【前端】的编码，需求细节见 docs/aiflow/SPEC.md，界面以需求素材里的原型/设计稿为准。",
@@ -167,7 +188,7 @@
           "type": "agent",
           "role": "main",
           "mode": "edit",
-          "timeoutMin": 60,
+          "timeoutMin": 180,
           "when": "has('review', 'VERDICT: FAIL')",
           "prompt": [
             "以下是经需求方确认的审核意见（第 {{iter}} 轮），逐条修复【必须修复】和【建议修改】，完成后列出每条的处理结果：",

@@ -198,7 +198,7 @@ aiflow schedule rm|enable|disable <id>
 
 审核结论为 PASS 时循环结束；跑满 3 轮仍未通过，会问你再来一轮、接受现状还是终止。
 
-- **omc**：与 default 相同，但第一步以 `/deep-interview {{task}}` 进入 Claude，访谈结果从 `.omc/specs/` 收集；编码步骤用 `use` 要求 Claude 使用 OMC 的执行类 skill。前提是你的 Claude Code 已安装 OMC。
+- **omc**：与 default 相同，但第一步以 `/deep-interview {{task}}` 进入 Claude，访谈结果从 `.omc/specs/` 收集；交叉理解之后由 Codex 做一轮需求审核，审核意见交给主工具写需求定稿；编码步骤用 `use` 要求 Claude 使用 OMC 的执行类 skill。前提是你的 Claude Code 已安装 OMC。
 - **quick**：claude 实现 → codex 审核 → 你确认，不做访谈和方案。
 - 自定义：`aiflow wf init default` 复制到项目里，改 `roles` 换人，改 `steps` 换流程。
 

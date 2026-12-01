@@ -90,7 +90,7 @@
           "title": "后端 / 核心实现",
           "role": "longTask",
           "mode": "edit",
-          "timeoutMin": 90,
+          "timeoutMin": 360,
           "prompt": [
             "严格按照 docs/aiflow/PLAN.md 完成【后端/核心逻辑】的编码，需求细节见 docs/aiflow/SPEC.md。",
             "前端由另一位工程师同时开发，你看不到他的代码：严格按方案里的接口定义实现，不要修改前端文件。",
@@ -102,7 +102,7 @@
           "title": "前端实现",
           "role": "frontend",
           "mode": "edit",
-          "timeoutMin": 60,
+          "timeoutMin": 240,
           "when": "!has('plan', '无前端改动')",
           "prompt": [
             "严格按照 docs/aiflow/PLAN.md 完成【前端】的编码，需求细节见 docs/aiflow/SPEC.md，界面以需求素材里的原型/设计稿为准。",
@@ -141,7 +141,7 @@
           "type": "agent",
           "role": "main",
           "mode": "edit",
-          "timeoutMin": 60,
+          "timeoutMin": 180,
           "when": "has('review', 'VERDICT: FAIL')",
           "prompt": [
             "以下是经需求方确认的审核意见（第 {{iter}} 轮），逐条修复【必须修复】和【建议修改】，完成后列出每条的处理结果：",

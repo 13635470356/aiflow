@@ -1,11 +1,12 @@
 {
   "name": "team",
-  "description": "知人善任：Claude 总指挥 + Gemini 创意顾问 + GPT 硬核工程师/守门员。大方案双模型各出一份再合并 → 你拍板 → 设计稿请 Gemini 审文案 → 派活给 GPT 写后端 → Claude 验收 → GPT 审查（最多 2 轮）→ 自动检查 → 汇报",
+  "description": "知人善任：Claude 总指挥 + Gemini 创意顾问 + GPT 守门员。大方案双模型各出一份再合并 → GPT 审核方案 → 你拍板 → 设计稿请 Gemini 审文案 → 定前后端接口 → Claude 写后端、Gemini 写前端及交互（并行）→ Claude 验收 → GPT 审查（最多 2 轮）→ 自动检查 → 汇报",
   "askUser": true,
   "roles": {
     "lead": "claude",
     "creative": "agy",
-    "backend": "codex",
+    "backend": "claude",
+    "frontend": "agy",
     "reviewer": "codex"
   },
   "steps": [
@@ -80,11 +81,43 @@
         "Gemini 方案：",
         "{{steps.plan-gemini.output}}",
         "",
+        "GPT 对上一版方案的审核意见（为空则忽略；逐条核实，采纳合理的）：",
+        "{{steps.plan-review.output}}",
+        "",
         "需求方对上一版的修改意见（为空则忽略）：{{feedback}}"
       ]
     },
-    { "id": "gate-plan", "title": "你来拍板方案", "type": "approve", "review": "merge-plan" },
-    { "id": "save-plan", "title": "保存方案", "type": "write", "from": "merge-plan", "to": "docs/aiflow/PLAN.md", "artifact": "实施方案" },
+    {
+      "id": "plan-review",
+      "title": "GPT 审核方案",
+      "role": "reviewer",
+      "ask": false,
+      "artifact": "方案审核意见",
+      "prompt": [
+        "你是严格的需求与方案审核者。对照需求和当前项目代码，审核下面这份实施方案，不要修改任何文件。",
+        "重点：是否准确覆盖需求（有无遗漏、理解偏差、擅自扩大范围）、与现有代码/数据/接口是否冲突、前后端接口是否完整一致、边界与异常场景、风险与回滚、验收标准是否可测试。",
+        "按【必须修改】【建议修改】两级列出，每条写清依据和修改建议。需求方会看你的意见决定是否打回重做。",
+        "",
+        "需求：{{task}}",
+        "",
+        "实施方案：",
+        "{{steps.merge-plan.output}}"
+      ]
+    },
+    {
+      "id": "gate-plan",
+      "title": "你来拍板方案",
+      "type": "approve",
+      "review": "merge-plan"
+    },
+    {
+      "id": "save-plan",
+      "title": "保存方案",
+      "type": "write",
+      "from": "merge-plan",
+      "to": "docs/aiflow/PLAN.md",
+      "artifact": "实施方案"
+    },
     {
       "id": "design",
       "title": "Claude 出设计稿",
@@ -131,52 +164,65 @@
         "{{steps.design-review.output}}"
       ]
     },
-    { "id": "save-design", "title": "保存设计稿", "type": "write", "from": "design-final", "to": "docs/aiflow/DESIGN.md", "artifact": "设计稿", "when": "!has('merge-plan', '无前端改动')" },
     {
-      "id": "dispatch",
-      "title": "定接口和验收标准（派活单）",
+      "id": "save-design",
+      "title": "保存设计稿",
+      "type": "write",
+      "from": "design-final",
+      "to": "docs/aiflow/DESIGN.md",
+      "artifact": "设计稿",
+      "when": "!has('merge-plan', '无前端改动')"
+    },
+    {
+      "id": "api",
+      "title": "定前后端接口和验收标准",
       "role": "lead",
       "prompt": [
-        "根据 docs/aiflow/PLAN.md 决定后端怎么分工。派活规则：",
-        "- 小修改、几十行代码、和页面紧耦合的部分，你自己做；",
-        "- 只有接口已定型的独立后端模块、算法、数据处理、性能相关的成块工作，才派给 GPT 工程师。",
-        "如果不需要派活，第一行单独写：无需派活，然后简要说明你自己要做的后端改动和接口。",
-        "如果需要派活，输出一份《派活单》（Markdown），GPT 只会看这份文档和代码，所以要精确、无歧义：",
-        "背景（一两句）、要改/新建的文件范围、接口定义（路径、方法、请求/响应字段与类型、错误码）、数据结构与数据库变更、边界条件、验收标准（可直接写成测试用例的条目）、必须写的测试、明确不要做的事（不要改前端、不要改无关文件）。",
-        "前端会由你在另一个独立代码副本里同时开发，所以接口定义必须完整。不要修改任何文件。"
+        "根据 docs/aiflow/PLAN.md 和 docs/aiflow/DESIGN.md（如有），输出一份《前后端接口约定》（Markdown）。",
+        "后端由 Claude、前端及交互由 Gemini 在各自独立的代码副本里【同时】开发，彼此看不到对方的代码，只会看这份文档和代码，所以要精确、无歧义：",
+        "背景（一两句）、后端要改/新建的文件范围、前端要改/新建的文件范围（尽量不要让两边改同一个文件）、接口定义（路径、方法、请求/响应字段与类型、错误码、分页规则）、数据结构与数据库变更、边界条件、验收标准（可直接写成测试用例的条目，前后端分开）、明确不要做的事。",
+        "如果本需求不涉及前端，只写后端部分。不要修改任何文件。"
       ]
     },
-    { "id": "save-dispatch", "title": "保存派活单", "type": "write", "from": "dispatch", "to": "docs/aiflow/TASK-backend.md", "artifact": "派活单", "when": "!has('dispatch', '无需派活')" },
+    {
+      "id": "save-api",
+      "title": "保存接口约定",
+      "type": "write",
+      "from": "api",
+      "to": "docs/aiflow/API.md",
+      "artifact": "接口约定"
+    },
     {
       "id": "build",
-      "title": "开发：GPT 写成块的后端，Claude 写前端（独立 worktree 并行）",
+      "title": "开发：Claude 写后端，Gemini 写前端及交互（独立 worktree 并行）",
       "type": "parallel",
       "isolation": "worktree",
       "steps": [
         {
           "id": "impl-backend",
-          "title": "GPT：写成块的后端",
+          "title": "Claude：后端",
           "role": "backend",
           "mode": "edit",
-          "timeoutMin": 90,
-          "when": "!has('dispatch', '无需派活')",
+          "timeoutMin": 360,
           "prompt": [
-            "【后端任务】严格按照 docs/aiflow/TASK-backend.md（派活单）实现，背景见 docs/aiflow/PLAN.md。",
-            "要求：只改派活单范围内的文件，不要改前端；按验收标准写测试并运行通过；遵循项目现有代码风格。",
-            "如果派活单里有矛盾、遗漏或明显错误，不要硬做，先指出来。",
-            "完成后输出：改动文件列表、每条验收标准的完成情况、测试运行结果、与派活单不一致的地方。"
+            "【后端任务】严格按照 docs/aiflow/API.md（前后端接口约定）和 docs/aiflow/PLAN.md 完成后端实现。",
+            "前端由 Gemini 在另一个代码副本里同时开发，你看不到他的代码：严格按接口约定实现，不要修改前端文件。",
+            "要求：按验收标准写测试并运行通过；遵循项目现有代码风格。如果接口约定里有矛盾、遗漏或明显错误，不要硬做，先指出来。",
+            "完成后输出：改动文件列表、每条验收标准的完成情况、测试运行结果、与接口约定不一致的地方。"
           ]
         },
         {
-          "id": "impl-lead",
-          "title": "Claude：前端和紧耦合的小改动",
-          "role": "lead",
+          "id": "impl-frontend",
+          "title": "Gemini：前端及交互",
+          "role": "frontend",
           "mode": "edit",
-          "timeoutMin": 90,
+          "timeoutMin": 240,
+          "when": "!has('merge-plan', '无前端改动')",
           "prompt": [
-            "【前端任务】按 docs/aiflow/PLAN.md 和 docs/aiflow/DESIGN.md（如有）完成前端和视觉、交互、动效，以及和页面紧耦合的小改动；文案以设计稿定稿为准。",
-            "如果 docs/aiflow/TASK-backend.md 不存在（无需派活），后端改动也由你完成；如果存在，后端由 GPT 在另一个代码副本里同时开发，你严格按其中的接口对接，不要改后端文件。",
-            "完成后输出：改动文件列表、关键实现说明、自测情况、未完成事项。"
+            "【前端任务】按 docs/aiflow/PLAN.md 和 docs/aiflow/DESIGN.md 完成前端页面、视觉、交互与动效；文案以设计稿定稿为准，界面以需求素材里的原型为准。",
+            "后端由 Claude 在另一个代码副本里同时开发，你看不到他的代码：严格按 docs/aiflow/API.md（前后端接口约定）对接，不要修改后端文件。",
+            "遵循项目现有代码风格，不要编造项目里不存在的组件或接口。",
+            "完成后输出：改动文件列表、关键实现说明、自测情况、与接口约定不一致的地方、未完成事项。"
           ]
         }
       ]
@@ -186,10 +232,10 @@
       "title": "Claude 验收：读改动、跑测试",
       "role": "lead",
       "mode": "edit",
-      "timeoutMin": 60,
+      "timeoutMin": 180,
       "prompt": [
         "前后端改动已经合并到当前工作区。你是验收负责人：",
-        "1. 用 git status / git diff 读全部改动，重点读 GPT 交付的后端，对照 docs/aiflow/TASK-backend.md 的验收标准逐条核对；",
+        "1. 用 git status / git diff 读全部改动，重点核对 Gemini 交付的前端与后端是否按 docs/aiflow/API.md 对齐，并按其中的验收标准逐条核对；",
         "2. 运行项目的测试和本地启动检查，修复前后端对接问题和明显缺陷；",
         "3. 对照 docs/aiflow/PLAN.md 检查同类场景是否补齐（比如列表加了筛选，导出是否也要支持）。",
         "输出验收结论表：验收项 | 结果（通过/已修复/未通过）| 说明。"
@@ -237,7 +283,7 @@
       "title": "自动检查",
       "role": "lead",
       "mode": "edit",
-      "timeoutMin": 45,
+      "timeoutMin": 180,
       "prompt": [
         "运行项目已有的全部自动检查（lint、类型检查、单元测试、构建，以 package.json / Makefile / CI 配置为准），修复失败项，直到全部通过或确认是本次改动之外的既有问题。",
         "另外：本次审查和验收中发现的问题，如果能用测试或检查规则防止以后再犯，补上对应的测试；不确定的列为建议。",
