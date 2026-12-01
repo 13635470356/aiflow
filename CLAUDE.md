@@ -34,8 +34,9 @@ desktop/server.js (HTTP + SSE) ─┴► desktop/api.js ─► src/jobs.js (JobM
                                                                                ▼
                                                       src/runner.js  runWorkflow(wf, {ui, ...})
                                                        ├─ src/proc.js   启动子进程/超时杀进程树
-                                                       ├─ src/git.js    worktree 快照/合并/patch
-                                                       └─ src/inputs.js 需求素材(docx/pptx/xlsx/Confluence/Figma/网页)
+                                                       ├─ src/git.js    worktree 快照/合并/patch；收尾提交/pull/push
+                                                       ├─ src/inputs.js 需求素材(docx/pptx/xlsx/Confluence/Figma/网页)
+                                                       └─ src/postrun.js 完成后收尾：自动提交推送 + src/jira.js 回写 Jira
 ```
 
 ### 引擎与 ui 适配器（关键抽象）
@@ -67,6 +68,7 @@ desktop/server.js (HTTP + SSE) ─┴► desktop/api.js ─► src/jobs.js (JobM
 - 角色解析 `resolveTool`：`roles` 映射 → `@main` 指向配置的主工具。
 - ASK 协议：后台子 agent 输出 `[[ASK]]...[[/ASK]]` 时主控暂停向用户提问，再带回答重跑同一步（`ask: false` 关闭）。
 - 运行产物写到 **目标项目** 的 `.aiflow/runs/<时间戳>/`（`prompts/`、`outputs/`、`artifacts/`、边跑边写的 `run.json`、`changes.diff`），桌面版"记录"页读取 `run.json`。worktree 在 `.aiflow/worktrees/`，`.aiflow/` 被写进 `.git/info/exclude`。
+- 完成后收尾 `post: { commit, jira }`（运行页/定时任务/续跑/CLI `--commit --jira` 透传到 `runWorkflow`）：只在 `status === 'done'` 且非 dry-run 时由 `runPost` 调 `postrun.js`。提交清单 = 运行前快照到收尾快照的差异 − 快照时已脏文件 − `.aiflow`/`.omc`。收尾失败不改变完成状态，结果写进 `post.md` 和 `run.json.postResult`。Jira 配置在 `config.integrations.jira`，保护分支在 `config.commit.protectedBranches`。
 
 ### 工具注册表
 

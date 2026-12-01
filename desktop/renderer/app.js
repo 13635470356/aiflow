@@ -320,6 +320,16 @@ async function loadSettings() {
   $('#set-conf-email').value = it.confluence?.email || '';
   $('#set-conf-token').value = it.confluence?.token || '';
   $('#set-figma-token').value = it.figma?.token || '';
+  const jira = it.jira || {};
+  $('#set-protected').value = cfg.commit?.protectedBranches ?? 'master,main';
+  $('#set-jira-base').value = jira.baseUrl || '';
+  $('#set-jira-user').value = jira.user || '';
+  $('#set-jira-pass').value = jira.pass || '';
+  $('#set-jira-projects').value = jira.projects || '';
+  $('#set-jira-cause').value = jira.causeField || '';
+  $('#set-jira-service').value = jira.serviceField || '';
+  $('#set-jira-resolved').value = jira.resolvedStatus || '';
+  $('#set-jira-pushed').value = jira.pushedStatus || '';
 }
 $('#settings-save').addEventListener('click', guard(async () => {
   let overrides, custom;
@@ -329,8 +339,13 @@ $('#settings-save').addEventListener('click', guard(async () => {
   const integrations = {
     confluence: { baseUrl: v('#set-conf-base'), email: v('#set-conf-email'), token: v('#set-conf-token') },
     figma: { token: v('#set-figma-token') },
+    jira: {
+      baseUrl: v('#set-jira-base'), user: v('#set-jira-user'), pass: $('#set-jira-pass').value, projects: v('#set-jira-projects'),
+      causeField: v('#set-jira-cause'), serviceField: v('#set-jira-service'), resolvedStatus: v('#set-jira-resolved'), pushedStatus: v('#set-jira-pushed'),
+    },
   };
-  await call('config:save', { defaultTimeoutMin: Number($('#set-timeout').value) || 30, overrides, custom, integrations });
+  const commit = { protectedBranches: v('#set-protected') };
+  await call('config:save', { defaultTimeoutMin: Number($('#set-timeout').value) || 30, overrides, custom, integrations, commit });
   await call('app:saveSettings', { maxConcurrent: Number($('#set-max').value) || 3, trayOnClose: $('#set-tray').checked, openAtLogin: $('#set-login').checked });
   toast('已保存。改了工具配置的话，到"工具"页重新检测。');
 }));
@@ -448,7 +463,7 @@ $('#run-start').addEventListener('click', guard(async () => {
   const cwd = formCwd();
   if (!cwd) { $('#run-cwd-pick').click(); return; }
   await call('project:use', cwd);
-  const job = await call('run:start', { cwd, file: $('#run-wf').value, task: $('#run-task').value, inputs: { files: IN.files.map((f) => f.path), links: IN.links, dirs: IN.dirs }, dryRun: $('#run-dry').checked, autoApprove: $('#run-auto').checked });
+  const job = await call('run:start', { cwd, file: $('#run-wf').value, task: $('#run-task').value, inputs: { files: IN.files.map((f) => f.path), links: IN.links, dirs: IN.dirs }, dryRun: $('#run-dry').checked, autoApprove: $('#run-auto').checked, post: { commit: $('#run-commit').checked, jira: $('#run-jira').checked } });
   onJob(job);
   selectJob(job.id);
   toast(job.status === 'queued' ? `已加入队列：${job.queuedReason}` : '任务已开始');
@@ -456,6 +471,7 @@ $('#run-start').addEventListener('click', guard(async () => {
 $('#run-schedule').addEventListener('click', guard(() => openScheduleEditor({
   cwd: formCwd(), workflow: $('#run-wf').value, task: $('#run-task').value,
   inputs: { files: IN.files.map((f) => f.path), links: [...IN.links], dirs: [...IN.dirs] }, approval: $('#run-auto').checked ? 'auto' : 'wait',
+  post: { commit: $('#run-commit').checked, jira: $('#run-jira').checked },
 })));
 
 // 任务列表
@@ -478,7 +494,7 @@ function renderJobs() {
     box.append(h('div', { class: 'job' + (SEL === j.id ? ' sel' : ''), onclick: () => selectJob(j.id) },
       h('div', { class: 'l1' }, h('span', { class: 'pj' }, j.project), j.source === 'schedule' ? h('span', { class: 'chip acc', title: j.scheduleName }, '⏰ 定时') : null, h('span', { class: `js ${j.status}${j.unmet ? ' unmet' : ''}` }, jobStatusText(j))),
       h('div', { class: 'tk', title: j.task }, j.task),
-      h('div', { class: 'mt' }, h('span', {}, j.workflowName), j.autoApprove ? h('span', {}, '无人值守') : null, j.queuedReason && j.status === 'queued' ? h('span', {}, j.queuedReason) : null, j.error ? h('span', { style: 'color:var(--err)' }, j.error.slice(0, 60)) : null)));
+      h('div', { class: 'mt' }, h('span', {}, j.workflowName), j.autoApprove ? h('span', {}, '无人值守') : null, j.post?.commit ? h('span', {}, '自动提交') : null, j.post?.jira ? h('span', {}, '回写Jira') : null, j.queuedReason && j.status === 'queued' ? h('span', {}, j.queuedReason) : null, j.error ? h('span', { style: 'color:var(--err)' }, j.error.slice(0, 60)) : null)));
   }
   const active = list.filter((j) => ['running', 'waiting'].includes(j.status)).length;
   const queued = list.filter((j) => j.status === 'queued').length;
@@ -666,6 +682,7 @@ async function loadSchedules() {
     box.append(h('div', { class: 'card sc' + (x.enabled ? '' : ' off') }, sw,
       h('div', { style: 'min-width:0' },
         h('div', { class: 'nm' }, x.name, h('span', { class: 'chip acc' }, x.whenText), h('span', { class: 'chip' + (x.approval === 'wait' ? ' you' : '') }, x.approval === 'wait' ? '等我拍板' : '无人值守'),
+          x.post?.commit ? h('span', { class: 'chip' }, '自动提交') : null, x.post?.jira ? h('span', { class: 'chip' }, '回写Jira') : null,
           x.lastStatus ? h('span', { class: `st-badge ${x.lastStatus === 'missed' ? 'stopped' : x.lastStatus}` }, `上次：${schedStatus[x.lastStatus] || x.lastStatus}`) : null),
         h('div', { class: 'ds' }, h('span', {}, `📁 ${x.project}`), h('span', {}, `⇄ ${baseName(x.workflow).replace(/\.json$/, '')}`), h('span', {}, `下次：${x.enabled ? fmtTime(x.nextRun) : '已停用'}`)),
         h('div', { class: 'ds', title: x.task }, h('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, x.task))),
@@ -686,6 +703,16 @@ async function loadSchedules() {
 A.on('sched:changed', () => { if (S.page === 'schedules') loadSchedules(); });
 A.on('sched:log', () => { if (S.page === 'schedules') loadSchedules(); });
 $('#sched-new').addEventListener('click', () => openScheduleEditor({ cwd: S.cwd }));
+
+/** “完成后”两个复选框：返回容器和读取当前值的函数 */
+function makePostBox(post = {}) {
+  const commit = h('input', { type: 'checkbox', checked: !!post.commit });
+  const jira = h('input', { type: 'checkbox', checked: !!post.jira });
+  const box = h('div', { style: 'display:flex;flex-direction:column;gap:8px' },
+    h('label', { class: 'check' }, commit, ' 完成后自动提交、拉取、推送（保护分支只本地提交）'),
+    h('label', { class: 'check' }, jira, ' 完成后回写 Jira（需求里有编号时）'));
+  return { box, get: () => ({ commit: commit.checked, jira: jira.checked }) };
+}
 
 async function openScheduleEditor(x = {}) {
   const st = {
@@ -755,6 +782,7 @@ async function openScheduleEditor(x = {}) {
     }
   };
   renderApproval();
+  const postBox = makePostBox(x.post);
 
   const m = openModal({
     title: st.id ? '编辑定时任务' : '新建定时任务', wide: true,
@@ -767,10 +795,11 @@ async function openScheduleEditor(x = {}) {
       h('label', { class: 'field' }, h('span', {}, '代码目录（可选）'), dirs),
       h('div', { class: 'field' }, h('span', {}, '什么时候执行'), kindSeg, whenBox, preview),
       h('div', { class: 'field' }, h('span', {}, '拍板方式'), approval),
+      h('div', { class: 'field' }, h('span', {}, '完成后'), postBox.box),
     ],
     footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'), h('button', { class: 'btn primary', onclick: guard(async () => {
       const saved = await call('sched:save', { id: st.id, name: name.value.trim(), cwd: cwd.value.trim(), workflow: wfSel.value, task: task.value.trim(),
-        inputs: { files: st.inputs.files, links: links.value.split(/\s+/).filter(Boolean), dirs: dirs.value.split('\n').map((x) => x.trim()).filter(Boolean) }, when: st.when, approval: st.approval, enabled: x.enabled ?? true });
+        inputs: { files: st.inputs.files, links: links.value.split(/\s+/).filter(Boolean), dirs: dirs.value.split('\n').map((x) => x.trim()).filter(Boolean) }, when: st.when, approval: st.approval, post: postBox.get(), enabled: x.enabled ?? true });
       m.close();
       toast(`已保存，下次执行：${fmtTime(saved.nextRun)}`);
       go('schedules');
@@ -892,6 +921,7 @@ async function openResume(run) {
     render();
     return box;
   };
+  const postBox = makePostBox(info.post);
   const stepName = `第 ${info.index + 1}/${info.total} 步"${info.step.title}"`;
   const adoptBox = info.adopt ? [h('div', { class: 'section-t' }, '失败的这一步'), radios([
     [false, '重新执行这一步', `从${stepName}开始重新执行。`],
@@ -901,10 +931,11 @@ async function openResume(run) {
     title: '继续执行', wide: true,
     body: [h('p', { class: 'hint' }, `从${stepName}继续，之前完成的步骤及其结果保留；在循环里失败时整个循环从第 1 轮开始。结果续写到这条记录里。`),
       ...adoptBox,
-      h('div', { class: 'section-t' }, '拍板方式'), radios([[true, '无人值守', '自动通过拍板，子 agent 的问题按它的推荐处理，失败直接终止。'], [false, '等我拍板', '遇到拍板、提问和失败时弹窗等你处理。']], 'auto')],
+      h('div', { class: 'section-t' }, '拍板方式'), radios([[true, '无人值守', '自动通过拍板，子 agent 的问题按它的推荐处理，失败直接终止。'], [false, '等我拍板', '遇到拍板、提问和失败时弹窗等你处理。']], 'auto'),
+      h('div', { class: 'section-t' }, '完成后'), postBox.box],
     footer: [h('button', { class: 'btn', onclick: () => m.close() }, '取消'),
       h('button', { class: 'btn primary', onclick: guard(async () => {
-        const job = await call('run:resume', { cwd, runId: run.id, adopt: st.adopt, autoApprove: st.auto });
+        const job = await call('run:resume', { cwd, runId: run.id, adopt: st.adopt, autoApprove: st.auto, post: postBox.get() });
         m.close();
         onJob(job); go('run'); selectJob(job.id);
         toast(job.status === 'queued' ? `已加入队列：${job.queuedReason}` : '已继续执行');

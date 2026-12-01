@@ -17,14 +17,16 @@ aiflow — 本机 AI 编程 CLI 编排器
   aiflow wf list                    列出可用工作流
   aiflow wf show <名称>             查看工作流的分工
   aiflow wf init [名称]             把内置工作流复制到当前项目 .aiflow/workflows/ 以便自定义
-  aiflow run <工作流> --task "<需求>" | --task-file <文件> [--file 素材 ...] [--link 网址 ...] [--dir 代码目录 ...] [--dry-run] [--yes]
+  aiflow run <工作流> --task "<需求>" | --task-file <文件> [--file 素材 ...] [--link 网址 ...] [--dir 代码目录 ...] [--dry-run] [--yes] [--commit] [--jira]
+                                    --commit 完成后自动提交、拉取、推送（保护分支只本地提交，不推送）
+                                    --jira 完成后回写需求里的 Jira 编号（原因分析/影响的服务/备注，并流转状态）
                                     --file 可多次：Word/PPT/Excel/PDF/图片等；--link 可多次：Confluence/Figma/网页
                                     --dir 可多次：项目目录之外、子 agent 需要读写的代码目录（如前端、后端仓库）
   aiflow skills [工具id]            列出各工具已安装的 skill/命令/子代理/插件/规则/MCP
   aiflow stats [--days 30]          各工具/角色的调用次数、成功率、耗时、费用、提问次数
   aiflow schedule list               查看定时任务
   aiflow schedule add --name 名称 --task "需求" [--workflow quick] [--cwd 项目路径] [--dir 代码目录 ...]
-         (--daily 09:00 | --weekdays 09:00 | --every 3 | --at 2026-11-25T09:00 | --cron "0 9 * * 1-5") [--wait]
+         (--daily 09:00 | --weekdays 09:00 | --every 3 | --at 2026-11-25T09:00 | --cron "0 9 * * 1-5") [--wait] [--commit] [--jira]
   aiflow schedule rm|enable|disable <id>
   aiflow scheduler                  后台执行定时任务（无界面，全部按无人值守执行；桌面版开着时不需要它）
   aiflow ui [--port 7788]           网页模式：在浏览器里使用图形界面（无需安装桌面版）
@@ -140,7 +142,7 @@ export async function main(argv) {
       if (!task) throw new Error('需要 --task "需求描述" 或 --task-file 需求.md');
       const inputs = { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [], dirs: (opts.dir || []).map((d) => path.resolve(cwd, d)) };
       for (const f of inputs.files) if (!fs.existsSync(f)) throw new Error(`素材文件不存在：${f}`);
-      await runCli(wf, { task, inputs, cfg, cwd, dryRun: !!opts['dry-run'], autoApprove: !!opts.yes });
+      await runCli(wf, { task, inputs, cfg, cwd, dryRun: !!opts['dry-run'], autoApprove: !!opts.yes, post: { commit: !!opts.commit, jira: !!opts.jira } });
       break;
     }
     case 'skills': {
@@ -188,7 +190,7 @@ export async function main(argv) {
           : opts.weekdays ? { kind: 'weekly', days: [1, 2, 3, 4, 5], time: opts.weekdays } : { kind: 'daily', time: opts.daily || '09:00' };
         const wcwd = path.resolve(opts.cwd || cwd);
         const wf = loadWorkflow(wcwd, opts.workflow || 'quick');
-        const x = S.upsertSchedule({ name: opts.name, cwd: wcwd, workflow: wf.__file, task: opts['task-file'] ? fs.readFileSync(opts['task-file'], 'utf8') : opts.task, inputs: { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [], dirs: (opts.dir || []).map((d) => path.resolve(cwd, d)) }, when, approval: opts.wait ? 'wait' : 'auto' });
+        const x = S.upsertSchedule({ name: opts.name, cwd: wcwd, workflow: wf.__file, task: opts['task-file'] ? fs.readFileSync(opts['task-file'], 'utf8') : opts.task, inputs: { files: (opts.file || []).map((f) => path.resolve(cwd, f)), links: opts.link || [], dirs: (opts.dir || []).map((d) => path.resolve(cwd, d)) }, when, approval: opts.wait ? 'wait' : 'auto', post: { commit: !!opts.commit, jira: !!opts.jira } });
         console.log(c.green(`已添加 ${x.id}：${S.describeWhen(x.when)}，下次 ${new Date(x.nextRun).toLocaleString()}`));
         if (x.approval === 'wait') console.log(c.yellow('"等我拍板"的计划需要桌面版开着（或 aiflow ui），由界面弹窗拍板。'));
       } else if (sub === 'rm') { S.deleteSchedule(pos[2]); console.log('已删除'); }
@@ -222,7 +224,7 @@ export async function main(argv) {
         onLog: (lvl, t) => console.log(`${stamp()} ${lvl === 'warn' ? c.yellow(t) : t}`),
         onDue: async (x) => {
           if (x.approval === 'wait') console.log(c.yellow(`${stamp()} 计划"${x.name}"设置为"等我拍板"，命令行后台模式没有界面，改为无人值守执行`));
-          mgr.start({ cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, autoApprove: true, source: 'schedule', scheduleId: x.id, scheduleName: x.name });
+          mgr.start({ cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, autoApprove: true, post: x.post, source: 'schedule', scheduleId: x.id, scheduleName: x.name });
         },
       });
       console.log(c.green('aiflow 定时任务后台已启动，按 Ctrl+C 退出。'));

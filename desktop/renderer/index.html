@@ -89,6 +89,8 @@
               <div class="opts">
                 <label class="check"><input type="checkbox" id="run-dry"> 只预览每步的调用命令（不执行）</label>
                 <label class="check"><input type="checkbox" id="run-auto"> 无人值守（自动通过拍板，跳过需要对话的步骤）</label>
+                <label class="check"><input type="checkbox" id="run-commit"> 完成后自动提交、拉取、推送（保护分支只本地提交）</label>
+                <label class="check"><input type="checkbox" id="run-jira"> 完成后回写 Jira（需求里有编号时：原因分析/影响的服务/备注，状态改为已解决，推送成功后改为开发联测）</label>
               </div>
               <div class="btns">
                 <button class="btn" id="run-schedule">设为定时任务…</button>
@@ -216,6 +218,27 @@
             <label class="field grow"><span>Figma 个人访问令牌</span><input type="password" id="set-figma-token" placeholder="figd_..."></label>
             <div class="grow"><small style="color:var(--text-3)">令牌只保存在本机 %USERPROFILE%\.aiflow\config.json。Figma 链接会导出画板为 PNG，供子 agent 查看原型。</small></div>
           </div>
+        </div>
+        <div class="card form-grid">
+          <div class="section-t" style="margin:0">完成后自动提交 / 回写 Jira</div>
+          <div class="row">
+            <label class="field grow"><span>保护分支（逗号分隔，这些分支只本地提交不推送）</span><input type="text" id="set-protected" placeholder="master,main"></label>
+          </div>
+          <div class="row">
+            <label class="field grow"><span>Jira 地址</span><input type="text" id="set-jira-base" placeholder="http://jira.example.local"></label>
+            <label class="field grow"><span>用户名</span><input type="text" id="set-jira-user"></label>
+            <label class="field grow"><span>密码</span><input type="password" id="set-jira-pass"></label>
+          </div>
+          <div class="row">
+            <label class="field grow"><span>项目前缀（只识别这些前缀的编号）</span><input type="text" id="set-jira-projects" placeholder="WUYE,ABC"></label>
+            <label class="field grow"><span>原因分析字段 id</span><input type="text" id="set-jira-cause" placeholder="customfield_12400"></label>
+            <label class="field grow"><span>影响的服务字段 id</span><input type="text" id="set-jira-service" placeholder="customfield_12700"></label>
+          </div>
+          <div class="row">
+            <label class="field grow"><span>回写后状态</span><input type="text" id="set-jira-resolved" placeholder="已解决"></label>
+            <label class="field grow"><span>推送后状态</span><input type="text" id="set-jira-pushed" placeholder="开发联测"></label>
+          </div>
+          <small style="color:var(--text-3)">密码只保存在本机 %USERPROFILE%\.aiflow\config.json；用户名/密码留空时读取环境变量 JIRA_USER / JIRA_PASS。</small>
         </div>
         <div class="card form-grid">
           <label class="field"><span>默认超时（分钟）</span><input type="number" id="set-timeout" min="1" max="600"></label>

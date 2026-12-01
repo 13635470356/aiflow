@@ -57,7 +57,7 @@ function killTree(child) {
  * 启动子进程并实时输出。返回 { code, stdout, stderr, timedOut }
  * onLine(stream, line) 用于实时显示
  */
-export function runStreaming(file, args, { stdin, cwd, timeoutMs, onLine, signal, cliSigint = false }) {
+export function runStreaming(file, args, { stdin, cwd, timeoutMs, onLine, signal, cliSigint = false, env }) {
   return new Promise((resolve) => {
     const shell = needsShell(file);
     const child = spawn(shell ? `"${file}"` : file, shell ? args.map(quoteWin) : args, {
@@ -65,7 +65,7 @@ export function runStreaming(file, args, { stdin, cwd, timeoutMs, onLine, signal
       shell,
       windowsHide: true,
       detached: !isWin, // Unix 下独立进程组，超时可整组杀掉
-      env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
+      env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0', ...env },
     });
     let stdout = '', stderr = '', timedOut = false;
     const bufs = { stdout: '', stderr: '' };

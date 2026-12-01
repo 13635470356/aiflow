@@ -21,6 +21,7 @@ import { toolDef, HOME_DIR } from './config.js';
 import { runStreaming, gitChanged } from './proc.js';
 import * as G from './git.js';
 import { prepareInputs } from './inputs.js';
+import { checkPostOptions, runPostActions } from './postrun.js';
 
 // ───────── 模板与条件 ─────────
 function render(tpl, ctx) {
@@ -134,7 +135,7 @@ function saveRun(env) {
       startedAt: env.startedAt, endedAt: env.endedAt, status: env.status, error: env.error,
       calls: env.calls, artifacts: env.artifacts, log: env.log,
       // 以下供"继续执行"恢复现场：下一个要跑的顶层步骤、步骤结果、运行前快照、运行前已有的改动
-      autoApprove: env.autoApprove, next: env.next, ctx: env.ctx, baselines: env.baselines, pid: process.pid,
+      autoApprove: env.autoApprove, post: env.post, postResult: env.postResult, next: env.next, ctx: env.ctx, baselines: env.baselines, pid: process.pid,
       preDirty: env.preDirty.size ? Object.fromEntries(env.preDirty) : undefined,
     }, null, 2));
   } catch { /* 忽略 */ }
@@ -657,6 +658,27 @@ export function planResume(runDir, wf) {
   return { run, index, step: { id: s.id, title: s.title || s.id, type: s.type || 'agent' }, ctx, adopt };
 }
 
+/** 完成后的收尾动作：失败只记录和提示，不改变工作流的完成状态 */
+async function runPost(env) {
+  env.ui.event('step', { stepId: '_post', title: '提交 / 回写 Jira', type: 'post', depth: 0 });
+  // 起草用工作流 roles.main（没有则主工具）；每个编号单独的提示词/输出文件，互不覆盖
+  const tool = resolveTool('main', env.wf, env.cfg);
+  const draft = (prompt, key) => callTool(tool, prompt, env, { stepId: '_post', title: `起草 Jira 回写 ${key}`, mode: 'read', ask: false, role: 'main', iterTag: `.${key}` });
+  let failed = false;
+  try {
+    env.postResult = await runPostActions(env, draft);
+    addArtifact(env, { title: '提交与 Jira 回写', file: path.join(env.runDir, 'post.md'), stepId: '_post' });
+    failed = [...env.postResult.commit, ...env.postResult.jira].some((r) => r.error);
+  } catch (e) {
+    if (env.signal?.aborted) throw e;
+    failed = true;
+    env.postResult = { error: e.message };
+    env.ui.event('info', { level: 'err', text: `提交 / 回写 Jira 出错：${e.message}` });
+  }
+  env.ui.event('step-done', { stepId: '_post', status: failed ? 'failed' : 'done' });
+  saveRun(env);
+}
+
 /** 运行前快照：项目目录 + 每个是 git 仓库的额外代码目录，结束时各生成一份本次运行的改动 */
 function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {}) {
   const { cwd } = env;
@@ -685,15 +707,16 @@ function takeBaselines(env, wf, ctx, { recordDirty = true, partial = false } = {
  * 运行工作流。返回 { ok, runDir, error? }
  * inputs: { files: [路径], links: [网址] } 需求素材，会整理到 runDir/inputs 并附在需求后面
  * resume: { runId, adopt } 继续执行一条失败/停止的运行记录（写回原记录目录）；adopt 表示采用失败步骤已有的输出，从下一步继续
+ * post: { commit, jira } 完成后自动提交/拉取/推送、回写 Jira（见 postrun.js），只在状态为 done 时执行
  */
-export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = false, autoApprove = false, signal, cli = false, resume = null }) {
+export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = false, autoApprove = false, signal, cli = false, resume = null, post = {} }) {
   if (!cfg.main) throw new Error('还没设置主工具');
   const runId = resume ? path.basename(resume.runId) : new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const runDir = path.join(cwd, '.aiflow', 'runs', runId);
   const plan = resume ? planResume(runDir, wf) : null;
   fs.mkdirSync(runDir, { recursive: true });
   const wfName = wf.name || path.basename(wf.__file || 'wf', '.json');
-  const env = { wf, wfName, cfg, cwd, rootCwd: cwd, runDir, dryRun, autoApprove, signal, cli, ui, task, inputs: [], log: [], calls: [], artifacts: [], askQ: { p: Promise.resolve() }, startedAt: new Date().toISOString(), status: 'running',
+  const env = { wf, wfName, cfg, cwd, rootCwd: cwd, runDir, dryRun, autoApprove, signal, cli, ui, task, post: { commit: !!post.commit, jira: !!post.jira }, inputs: [], log: [], calls: [], artifacts: [], askQ: { p: Promise.resolve() }, startedAt: new Date().toISOString(), status: 'running',
     dirs: [], preDirty: new Map(), dirWarned: new Set(), unmet: [], fileTag: '', baselines: [] };
   const ctx = plan ? plan.ctx : { task, feedback: '', runDir: relPath(cwd, runDir), steps: {} };
   env.ctx = ctx;
@@ -727,6 +750,7 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
       env.baselines = takeBaselines(env, wf, ctx);
     }
     if (env.dirs.length) ui.event('info', { level: 'info', text: `额外代码目录：${env.dirs.join('、')}` });
+    if (!dryRun) checkPostOptions(env);
     saveRun(env);
     if (!plan && inputs && (inputs.files?.length || inputs.links?.length)) {
       const r = await prepareInputs({ runDir, cwd, files: inputs.files || [], links: inputs.links || [], cfg, ui });
@@ -747,7 +771,9 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     }
     await runSteps(wf.steps, ctx, env, 0, start);
     env.status = env.unmet.length ? 'done-unmet' : 'done';
-    ui.event('done', { runDir, unmet: env.unmet.length > 0 });
+    if (env.status === 'done' && !dryRun && (env.post.commit || env.post.jira)) await runPost(env);
+    else if (env.status === 'done-unmet' && !dryRun && (env.post.commit || env.post.jira)) ui.event('info', { level: 'warn', text: '没有达到结束条件，不自动提交、不回写 Jira' });
+    ui.event('done',{ runDir, unmet: env.unmet.length > 0 });
     return { ok: true, runDir, unmet: env.unmet.length > 0 };
   } catch (e) {
     env.status = env.signal?.aborted ? 'stopped' : 'failed';

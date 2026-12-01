@@ -30,14 +30,14 @@ export class JobManager {
   busyCwd(cwd) { return this.running().some((j) => norm(j.cwd) === norm(cwd)); }
 
   /** 新建任务：能跑就立即跑，否则排队。resume: { runId, adopt } 表示继续执行一条运行记录 */
-  start({ cwd, workflow, task, inputs, dryRun = false, autoApprove = false, source = 'manual', scheduleId = null, scheduleName = null, resume = null }) {
+  start({ cwd, workflow, task, inputs, dryRun = false, autoApprove = false, post = {}, source = 'manual', scheduleId = null, scheduleName = null, resume = null }) {
     if (!task?.trim()) throw new Error('请填写需求');
     const cfg = loadConfig();
     if (!cfg.main) throw new Error('还没有主工具，请先检测工具并设置');
     const wf = loadWorkflow(cwd, workflow); // 先校验工作流存在
     const job = {
       id: crypto.randomBytes(4).toString('hex'), cwd, workflow: wf.__file, workflowName: wf.name || path.basename(wf.__file, '.json'),
-      task, inputs, dryRun, autoApprove, source, scheduleId, scheduleName, resume,
+      task, inputs, dryRun, autoApprove, post: { commit: !!post?.commit, jira: !!post?.jira }, source, scheduleId, scheduleName, resume,
       status: 'queued', createdAt: new Date().toISOString(), queuedReason: '',
     };
     this.jobs.set(job.id, job);
@@ -70,7 +70,7 @@ export class JobManager {
     let wf;
     try { wf = loadWorkflow(j.cwd, j.workflow); } catch (e) { return this.finish(j, { ok: false, error: e.message }); }
     const ui = { ...j.ui, event: (type, data) => { if (type === 'run-start') { j.runDir = data.runDir; this.onChange(this.view(j)); } j.ui.event(type, data); } };
-    runWorkflow(wf, { task: j.task, inputs: j.inputs, cfg, cwd: j.cwd, ui, dryRun: j.dryRun, autoApprove: j.autoApprove, signal: j.controller.signal, resume: j.resume })
+    runWorkflow(wf, { task: j.task, inputs: j.inputs, cfg, cwd: j.cwd, ui, dryRun: j.dryRun, autoApprove: j.autoApprove, post: j.post, signal: j.controller.signal, resume: j.resume })
       .then((r) => this.finish(j, r), (e) => this.finish(j, { ok: false, error: e.message }));
   }
 

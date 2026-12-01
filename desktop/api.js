@@ -85,7 +85,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       owner,
       onLog: (level, text) => { schedLog.unshift({ at: new Date().toISOString(), level, text }); schedLog.length = Math.min(schedLog.length, 100); send('sched:log', { level, text }); },
       onDue: async (x) => {
-        jobs.start({ cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, autoApprove: x.approval !== 'wait', source: 'schedule', scheduleId: x.id, scheduleName: x.name });
+        jobs.start({ cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, autoApprove: x.approval !== 'wait', post: x.post, source: 'schedule', scheduleId: x.id, scheduleName: x.name });
         send('sched:changed', {});
       },
     });
@@ -130,10 +130,10 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     },
     'tools:skills': (id, cwd) => inspectSkills(toolDef(loadConfig(), id), cwd || process.cwd()),
 
-    'config:get': () => { const c = loadConfig(); return { defaultTimeoutMin: c.defaultTimeoutMin, overrides: c.overrides, custom: c.custom, integrations: c.integrations || {} }; },
+    'config:get': () => { const c = loadConfig(); return { defaultTimeoutMin: c.defaultTimeoutMin, overrides: c.overrides, custom: c.custom, integrations: c.integrations || {}, commit: c.commit || {} }; },
     'config:save': (patch) => {
       const cfg = loadConfig();
-      for (const k of ['defaultTimeoutMin', 'overrides', 'custom', 'integrations']) if (k in patch) cfg[k] = patch[k];
+      for (const k of ['defaultTimeoutMin', 'overrides', 'custom', 'integrations', 'commit']) if (k in patch) cfg[k] = patch[k];
       saveConfig(cfg);
       return true;
     },
@@ -194,7 +194,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       // 旧记录没存拍板方式：如果是定时任务跑出来的，按定时任务的设置
       const sched = scheduleOfRun(dir);
       const autoApprove = p.run.autoApprove ?? (sched ? sched.approval !== 'wait' : false);
-      return { step: p.step, index: p.index, total: wf.steps.length, adopt: p.adopt, autoApprove };
+      return { step: p.step, index: p.index, total: wf.steps.length, adopt: p.adopt, autoApprove, post: p.run.post || sched?.post || {} };
     },
     'os:pickFolder': async () => (platform.pickFolder ? platform.pickFolder() : { unsupported: true }),
     'os:openPath': async (p) => { await platform.openPath?.(p); return true; },
@@ -211,8 +211,8 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     // ───── 任务（可同时运行多个，不同项目并行，同一项目排队） ─────
     'jobs:list': () => jobs.list(),
     'jobs:pending': () => [...pending.keys()],
-    'run:start': ({ cwd, file, task, inputs, dryRun, autoApprove }) => jobs.start({ cwd, workflow: file, task, inputs, dryRun: !!dryRun, autoApprove: !!autoApprove }),
-    'run:resume': ({ cwd, runId, adopt, autoApprove }) => {
+    'run:start': ({ cwd, file, task, inputs, dryRun, autoApprove, post }) => jobs.start({ cwd, workflow: file, task, inputs, dryRun: !!dryRun, autoApprove: !!autoApprove, post }),
+    'run:resume': ({ cwd, runId, adopt, autoApprove, post }) => {
       const id = path.basename(runId);
       const dir = path.join(cwd, '.aiflow', 'runs', id);
       if (jobs.list().some((j) => ['queued', 'running', 'waiting'].includes(j.status)
@@ -220,7 +220,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
       const r = JSON.parse(fs.readFileSync(path.join(dir, 'run.json'), 'utf8'));
       // 定时任务跑出来的记录：续跑结果也记进该定时任务的历史
       const sched = scheduleOfRun(dir);
-      return jobs.start({ cwd, workflow: runWorkflowRef(dir), task: r.task, inputs: null, autoApprove: !!autoApprove, resume: { runId: id, adopt: !!adopt },
+      return jobs.start({ cwd, workflow: runWorkflowRef(dir), task: r.task, inputs: null, autoApprove: !!autoApprove, post, resume: { runId: id, adopt: !!adopt },
         ...(sched ? { source: 'schedule', scheduleId: sched.id, scheduleName: sched.name } : {}) });
     },
     'run:stop': (jobId) => {
@@ -244,7 +244,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     'sched:runNow': (id) => {
       const x = S.loadSchedules().find((y) => y.id === id);
       if (!x) throw new Error('计划不存在');
-      return jobs.start({ cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, autoApprove: x.approval !== 'wait', source: 'schedule', scheduleId: x.id, scheduleName: x.name });
+      return jobs.start({ cwd: x.cwd, workflow: x.workflow, task: x.task, inputs: x.inputs, autoApprove: x.approval !== 'wait', post: x.post, source: 'schedule', scheduleId: x.id, scheduleName: x.name });
     },
     'sched:preview': (when) => {
       S.validateWhen(when);

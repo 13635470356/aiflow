@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runStreaming } from './proc.js';
 
 const IDENTITY = { GIT_AUTHOR_NAME: 'aiflow', GIT_AUTHOR_EMAIL: 'aiflow@localhost', GIT_COMMITTER_NAME: 'aiflow', GIT_COMMITTER_EMAIL: 'aiflow@localhost' };
 
@@ -93,6 +94,86 @@ export function finishMerge(dir) {
 export function head(dir) { return must(git(dir, ['rev-parse', 'HEAD']), '读取 HEAD'); }
 export function diff(cwd, a, b) { return must(git(cwd, ['diff', '--binary', a, b]), '生成差异') + '\n'; }
 export function diffStat(cwd, a, b) { return git(cwd, ['diff', '--stat', a, b]).out.trim(); }
+
+// ───────── 完成后自动提交 / 拉取 / 推送（用你自己的 git 身份，不跳过 hook） ─────────
+// 提交（可能跑 hook）和网络操作走异步子进程：不阻塞界面进程，可超时、可被"停止"打断
+const COMMIT_TIMEOUT_MS = 10 * 60000;
+const NET_TIMEOUT_MS = 5 * 60000;
+// 文件名按字面匹配，避免 pages/[id].vue 之类被当成通配符多匹配
+const LITERAL = { GIT_LITERAL_PATHSPECS: '1' };
+const splitZ = (s) => s.split('\0').filter(Boolean);
+
+/** 禁止弹出凭据输入，否则无界面的后台任务会一直挂住。你自己配置了 ssh 命令时不覆盖 */
+function noPromptEnv(dir) {
+  const env = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' };
+  const custom = process.env.GIT_SSH_COMMAND || process.env.GIT_SSH || git(dir, ['config', 'core.sshCommand']).out.trim();
+  if (!custom) env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes';
+  return env;
+}
+async function gitAsync(dir, args, { env, input, timeoutMs, signal } = {}) {
+  const r = await runStreaming('git', ['-c', 'core.quotepath=false', ...args], { cwd: dir, stdin: input ?? null, timeoutMs, signal, env });
+  const err = r.timedOut ? `超时（${Math.round(timeoutMs / 60000)} 分钟）` : signal?.aborted ? '已停止' : (r.stderr || r.stdout).trim().slice(0, 600);
+  return { ok: r.code === 0 && !r.timedOut, err };
+}
+
+export function getRepoRoot(dir) { return must(git(dir, ['rev-parse', '--show-toplevel']), '读取仓库根目录'); }
+/** 当前分支名；分离 HEAD 时为空串 */
+export function getCurrentBranch(dir) { return git(dir, ['branch', '--show-current']).out.trim(); }
+
+/** 两个提交之间改动的文件（仓库相对路径，含删除，重命名拆成删除+新增） */
+export function listChangedFiles(dir, a, b) {
+  return splitZ(must(git(dir, ['diff', '--name-only', '-z', '--no-renames', a, b]), '列出改动文件'));
+}
+/** 快照提交里相对其父提交（=拍快照时的 HEAD）有改动的文件，即拍快照时工作区已有的改动 */
+export function listSnapshotDirty(dir, snap) {
+  const parent = git(dir, ['rev-parse', '--verify', '-q', `${snap}^`]).out.trim();
+  if (!parent) return splitZ(must(git(dir, ['ls-tree', '-r', '-z', '--name-only', snap]), '列出快照文件'));
+  return listChangedFiles(dir, parent, snap);
+}
+
+/** 只暂存并提交指定文件。暂存区里已有清单外的文件时拒绝（不动你已暂存的内容）；提交失败时撤销暂存。返回提交 id */
+export async function commitFiles(dir, files, message, { signal } = {}) {
+  const want = new Set(files);
+  const staged = splitZ(git(dir, ['diff', '--cached', '--name-only', '-z']).out);
+  const extra = staged.filter((f) => !want.has(f));
+  if (extra.length) throw new Error(`暂存区里已有不属于本次运行的文件，未提交：${extra.slice(0, 10).join('、')}`);
+  // 文件清单走标准输入，规避 Windows 命令行长度上限；-A 让被删除的文件也能暂存
+  const input = files.join('\0');
+  must(git(dir, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], { input, env: LITERAL }), '暂存改动');
+  const r = await gitAsync(dir, ['commit', '-q', '-m', message], { timeoutMs: COMMIT_TIMEOUT_MS, signal });
+  if (!r.ok) {
+    // hook 失败等：把这些文件从暂存区撤下，改动仍留在工作区
+    const u = git(dir, ['reset', '-q', '--pathspec-from-file=-', '--pathspec-file-nul'], { input, env: LITERAL });
+    throw new Error(`提交失败${u.code === 0 ? '（已撤销暂存，改动仍在工作区）' : '（撤销暂存也失败了，请检查暂存区）'}：${r.err}`);
+  }
+  return head(dir);
+}
+
+/** 上游信息：{ remote, ref }；没有上游时为 null */
+export function getUpstream(dir, branch) {
+  const ref = git(dir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}']).out.trim();
+  if (!ref) return null;
+  return { ref, remote: git(dir, ['config', `branch.${branch}.remote`]).out.trim() || 'origin' };
+}
+export function hasRemote(dir, name) { return git(dir, ['remote']).out.split('\n').map((s) => s.trim()).includes(name); }
+/** 还没推送到该远端任何分支的提交 */
+export function listUnpushed(dir, remote) { return git(dir, ['log', '--format=%H', 'HEAD', '--not', `--remotes=${remote}`]).out.split('\n').map((s) => s.trim()).filter(Boolean); }
+
+/** git pull（合并方式）。失败时只要还处于合并中就 merge --abort 恢复原状，返回 { ok, err, conflicts, stillMerging } */
+export async function pullMerge(dir, { signal } = {}) {
+  const r = await gitAsync(dir, ['pull', '--no-rebase', '--no-edit'], { env: noPromptEnv(dir), timeoutMs: NET_TIMEOUT_MS, signal });
+  if (r.ok) return { ok: true };
+  const conflicts = conflictedFiles(dir);
+  const merging = () => git(dir, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).code === 0;
+  if (merging()) git(dir, ['merge', '--abort']);
+  return { ok: false, conflicts, err: r.err, stillMerging: merging() };
+}
+/** 推送当前分支；没有上游时 -u origin <分支>。禁止 --force */
+export async function pushBranch(dir, branch, upstream, { signal } = {}) {
+  const args = upstream ? ['push'] : ['push', '-u', 'origin', branch];
+  const r = await gitAsync(dir, args, { env: noPromptEnv(dir), timeoutMs: NET_TIMEOUT_MS, signal });
+  return r.ok ? { ok: true } : { ok: false, err: r.err };
+}
 
 /** 把补丁应用到工作区（不动暂存区）。冲突时尝试三方合并。 */
 export function applyPatch(cwd, patchFile) {
