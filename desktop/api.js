@@ -15,6 +15,7 @@ import { runInNewConsole } from '../src/proc.js';
 import crypto from 'node:crypto';
 import { JobManager } from '../src/jobs.js';
 import * as S from '../src/schedule.js';
+import { JIRA_DEFAULTS } from '../src/jira.js';
 
 export function createApi({ send, platform = {}, scheduler = true, owner = 'desktop' }) {
   const pending = new Map(); // 请求 id → { resolve, reject, jobId }
@@ -130,7 +131,7 @@ export function createApi({ send, platform = {}, scheduler = true, owner = 'desk
     },
     'tools:skills': (id, cwd) => inspectSkills(toolDef(loadConfig(), id), cwd || process.cwd()),
 
-    'config:get': () => { const c = loadConfig(); return { defaultTimeoutMin: c.defaultTimeoutMin, overrides: c.overrides, custom: c.custom, integrations: c.integrations || {}, commit: c.commit || {} }; },
+    'config:get': () => { const c = loadConfig(); return { defaultTimeoutMin: c.defaultTimeoutMin, overrides: c.overrides, custom: c.custom, integrations: c.integrations || {}, commit: c.commit || {}, jiraDefaults: JIRA_DEFAULTS }; },
     'config:save': (patch) => {
       const cfg = loadConfig();
       for (const k of ['defaultTimeoutMin', 'overrides', 'custom', 'integrations', 'commit']) if (k in patch) cfg[k] = patch[k];

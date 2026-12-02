@@ -29,6 +29,14 @@ export const cleanName = (v) => String(v || '').replace(/\r/g, '').trim();
 export const normalizeText = (v) => { const s = String(v || ''); return (s.charCodeAt(0) === 0xfeff ? s.slice(1) : s).replace(/\r\n/g, '\n').trim(); };
 const splitList = (v) => String(v || '').split(/[\s,，;；]+/).map((s) => s.trim()).filter(Boolean);
 
+/** 设置项留空时的默认值（字段 id 来自 jira-fix-bug 技能对公司 Jira 的实测）；设置页也用它回填 */
+export const JIRA_DEFAULTS = {
+  causeField: 'customfield_12400',
+  serviceField: 'customfield_12700',
+  resolvedStatus: '已解决',
+  pushedStatus: '开发联测',
+};
+
 /** 合并设置与环境变量，返回可用配置；缺项时 missing 列出缺什么 */
 export function getJiraConfig(cfg) {
   const j = cfg.integrations?.jira || {};
@@ -37,10 +45,10 @@ export function getJiraConfig(cfg) {
     user: j.user || process.env.JIRA_USER || '',
     pass: j.pass || process.env.JIRA_PASS || '',
     projects: splitList(j.projects).map((p) => p.toUpperCase()),
-    causeField: String(j.causeField || '').trim(),
-    serviceField: String(j.serviceField || '').trim(),
-    resolvedStatus: cleanName(j.resolvedStatus) || '已解决',
-    pushedStatus: cleanName(j.pushedStatus) || '开发联测',
+    causeField: String(j.causeField || '').trim() || JIRA_DEFAULTS.causeField,
+    serviceField: String(j.serviceField || '').trim() || JIRA_DEFAULTS.serviceField,
+    resolvedStatus: cleanName(j.resolvedStatus) || JIRA_DEFAULTS.resolvedStatus,
+    pushedStatus: cleanName(j.pushedStatus) || JIRA_DEFAULTS.pushedStatus,
   };
   const labels = { baseUrl: 'Jira 地址', user: '用户名', pass: '密码', causeField: '原因分析字段 id', serviceField: '影响的服务字段 id' };
   const missing = Object.keys(labels).filter((k) => !conf[k]).map((k) => labels[k]);

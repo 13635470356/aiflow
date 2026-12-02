@@ -326,10 +326,12 @@ async function loadSettings() {
   $('#set-jira-user').value = jira.user || '';
   $('#set-jira-pass').value = jira.pass || '';
   $('#set-jira-projects').value = jira.projects || '';
-  $('#set-jira-cause').value = jira.causeField || '';
-  $('#set-jira-service').value = jira.serviceField || '';
-  $('#set-jira-resolved').value = jira.resolvedStatus || '';
-  $('#set-jira-pushed').value = jira.pushedStatus || '';
+  // 未填写的项显示默认值（与后端留空时的回退值一致）
+  const jd = cfg.jiraDefaults || {};
+  $('#set-jira-cause').value = jira.causeField || jd.causeField || '';
+  $('#set-jira-service').value = jira.serviceField || jd.serviceField || '';
+  $('#set-jira-resolved').value = jira.resolvedStatus || jd.resolvedStatus || '';
+  $('#set-jira-pushed').value = jira.pushedStatus || jd.pushedStatus || '';
 }
 $('#settings-save').addEventListener('click', guard(async () => {
   let overrides, custom;
