@@ -3,11 +3,26 @@ import { app, BrowserWindow, ipcMain, dialog, shell, Notification, Menu, Tray, n
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApi } from './api.js';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, HOME_DIR } from '../src/config.js';
+import fs from 'node:fs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ICON = path.join(here, 'icon.png');
 let win, tray, quitting = false;
+
+// 卡顿记录：区分是主进程（引擎）卡住还是界面卡住，写到 ~/.aiflow/logs/desktop.log
+function logLag(text) {
+  try {
+    fs.mkdirSync(path.join(HOME_DIR, 'logs'), { recursive: true });
+    fs.appendFileSync(path.join(HOME_DIR, 'logs', 'desktop.log'), `${new Date().toISOString()} ${text}\n`);
+  } catch { /* 记录失败不影响运行 */ }
+}
+let lagAt = Date.now();
+setInterval(() => {
+  const lag = Date.now() - lagAt - 1000;
+  if (lag > 2000) logLag(`主进程卡顿 ${lag} ms（运行中任务 ${api.runningCount()} 个）`);
+  lagAt = Date.now();
+}, 1000).unref();
 
 // 只允许一个 aiflow 桌面版运行（避免定时任务被执行两次）
 if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
@@ -17,7 +32,7 @@ const notify = (body) => { if (Notification.isSupported()) new Notification({ ti
 
 const api = createApi({
   owner: 'desktop',
-  send: (channel, payload) => { if (win && !win.isDestroyed()) win.webContents.send(channel, payload); updateTray(); },
+  send: (channel, payload) => { if (win && !win.isDestroyed()) win.webContents.send(channel, payload); if (channel === 'job:update') updateTray(); },
   platform: {
     desktop: true,
     async pickFolder() {
@@ -80,6 +95,8 @@ function createWindow({ hidden = false } = {}) {
     webPreferences: { preload: path.join(here, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
   win.on('focus', () => win.flashFrame(false));
+  win.on('unresponsive', () => logLag(`界面无响应（运行中任务 ${api.runningCount()} 个）`));
+  win.on('responsive', () => logLag('界面恢复响应'));
   win.on('close', (e) => {
     if (quitting) return;
     const cfg = loadConfig();

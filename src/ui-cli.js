@@ -64,12 +64,20 @@ export function createCliUi() {
         case 'error': console.error(c.red(`\n✘ ${d.message}`)); break;
       }
     },
-    async approve({ content, file }) {
+    async approve({ content, file, editable = true, redo = [] }) {
       console.log(`\n${content || '(无内容)'}\n`);
       console.log(c.yellow(`内容已保存：${path.relative(process.cwd(), file)}`));
-      const d = await pick(c.bold('拍板？ [y]通过 / [e]手动编辑后通过 / [r]提意见让AI重做 / [n]终止 > '), ['y', 'e', 'r', 'n']);
+      const keys = ['y', ...(editable ? ['e'] : []), ...(redo.length ? ['r'] : []), 'n'];
+      const label = ['[y]通过', editable && '[e]手动编辑后通过', redo.length && '[r]提意见让AI重做', '[n]终止'].filter(Boolean).join(' / ');
+      const d = await pick(c.bold(`拍板？ ${label} > `), keys);
       if (d === 'e') { inputPause(); openInEditor(file); return { decision: 'e' }; }
-      if (d === 'r') return { decision: 'r', feedback: await ask('你的修改意见：') };
+      if (d === 'r') {
+        // 有多个退回点时先选退回到哪里
+        const to = redo.length > 1
+          ? redo[Number(await pick(c.bold(`退回到哪里？ ${redo.map((x, k) => `[${k + 1}]${x.label}`).join(' / ')} > `), redo.map((_, k) => String(k + 1)))) - 1].to
+          : redo[0].to;
+        return { decision: 'r', to, feedback: await ask('你的修改意见：') };
+      }
       return { decision: d };
     },
     async answer({ tool, stepId, questions }) {

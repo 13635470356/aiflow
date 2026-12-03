@@ -107,7 +107,7 @@ aiflow run quick --task "WUYE-123 列表分页错误" --commit --jira
 - `agent` / `parallel` 步骤：后台运行，实时显示输出（Claude 会显示 🔧 工具/Skill 调用和费用）；拿不准时输出 [[ASK]]，主控停下来问你。
 - `aiflow skills` 查看各工具装了什么；步骤里用 `"use": [...]` 点名要用的能力，用 `"args": [...]` 追加该步的 CLI 参数。
 
-内置工作流：`default`（完整流程）、`omc`（用 OMC /deep-interview 访谈）、`quick`（小改动）。
+内置工作流：`default`（完整流程）、`team`（OMC 深度访谈 → 共识方案 → 拍板后自动执行）、`quick`（小改动）。
 新增步骤类型 `interactive`、`loop`，通用字段 `when`、`use`、`args`、`ask`；`aiflow stats` 查看工具表现。
 **完整说明见《aiflow 使用手册》。**
 

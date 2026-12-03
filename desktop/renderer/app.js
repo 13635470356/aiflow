@@ -532,6 +532,7 @@ class RunView {
     this.jobId = job.id; this.cwd = job.cwd;
     this.steps = new Map(); this.order = []; this.curStep = new Map();
     this.panels = new Map(); this.blocks = new Map(); this.artifacts = [];
+    this.pending = new Map(); this.flushQueued = false;   // 待追加的日志行（按目标元素分组）
     this.active = null; this.pinnedAt = 0; this.runId = null;
     this.timelineEl = h('ol'); this.runDirEl = h('div', { class: 'run-dir' });
     this.tabs = h('div', { class: 'tabs' }); this.panelsEl = h('div', { class: 'panels' });
@@ -558,12 +559,28 @@ class RunView {
     for (const [k, p] of this.panels) { p.tab.classList.toggle('active', k === id); p.el.hidden = k !== id; if (k === id) p.dot.classList.remove('new'); }
   }
   autoFocus(id) { if (Date.now() - this.pinnedAt > 8000) this.activate(id); }
+  // 子 agent 输出可能一秒几百行：先攒起来，每帧合并成一次追加、一次裁剪、一次读布局，避免界面卡死
   appendTo(p, target, node) {
-    const nearBottom = p.el.scrollHeight - p.el.scrollTop - p.el.clientHeight < 80;
-    target.append(node);
-    while (target.childElementCount > 4000) target.firstChild.remove();
-    if (nearBottom) p.el.scrollTop = p.el.scrollHeight;
+    let q = this.pending.get(target);
+    if (!q) { q = { p, nodes: [] }; this.pending.set(target, q); }
+    q.nodes.push(node);
+    // 窗口隐藏（托盘）时不会刷新：攒到 8000 行一次裁掉一半，反正多的也会被裁掉
+    if (q.nodes.length > 8000) q.nodes = q.nodes.slice(-4000);
+    if (!this.flushQueued) { this.flushQueued = true; requestAnimationFrame(() => this.flush()); }
     if (this.active !== p.id && !p.dot.classList.contains('busy')) p.dot.classList.add('new');
+  }
+  flush() {
+    this.flushQueued = false;
+    const groups = [...this.pending];
+    this.pending.clear();
+    // 先统一读布局，再统一写，避免读写交替引起多次重排
+    const near = new Map(groups.map(([, q]) => [q.p, q.p.el.scrollHeight - q.p.el.scrollTop - q.p.el.clientHeight < 80]));
+    for (const [target, q] of groups) {
+      target.append(...q.nodes.slice(-4000));
+      const extra = target.childElementCount - 4000;
+      if (extra > 0) { const r = document.createRange(); r.setStartBefore(target.firstElementChild); r.setEndAfter(target.children[extra - 1]); r.deleteContents(); }
+    }
+    for (const [p, isNear] of near) if (isNear) p.el.scrollTop = p.el.scrollHeight;
   }
   mainLog(cls, text) { const p = this.panel('main', '主控'); this.appendTo(p, p.el, h('div', { class: 'ln ' + cls }, text)); }
   toolOut(d, node) { const p = this.panel(d.tool, d.tool); const blk = this.blocks.get(`${d.tool}|${d.stepId}`); this.appendTo(p, blk ? blk.querySelector('.blk-b') : p.el, node); }
@@ -997,29 +1014,36 @@ const youIcon = (t = '?') => h('span', { class: 'chip you', style: 'font-weight:
 
 function showApprove(id, p) {
   let mode = 'view', edited = false;
+  const editable = p.editable !== false;
+  // 旧请求（刷新后补发）没有 redo 字段时按"退回被审步骤"处理
+  const redo = p.redo || [{ to: p.review, label: '重做' }];
   const viewBox = h('div', { class: 'md-box' }, md(p.content || '(无内容)'));
   const ta = h('textarea', { class: 'editor', hidden: true, spellcheck: 'false' });
   ta.value = p.content || '';
   ta.addEventListener('input', () => { edited = ta.value !== p.content; approveBtn.textContent = edited ? '保存修改并通过' : '通过'; });
-  const seg = h('div', { class: 'seg' },
+  const seg = editable ? h('div', { class: 'seg' },
     h('button', { class: 'on', onclick: (e) => setMode('view', e) }, '预览'),
-    h('button', { onclick: (e) => setMode('edit', e) }, '编辑'));
+    h('button', { onclick: (e) => setMode('edit', e) }, '编辑')) : null;
   function setMode(m, e) {
     mode = m; seg.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === e.target));
     if (m === 'view') { viewBox.innerHTML = ''; viewBox.append(md(ta.value)); }
     viewBox.hidden = m !== 'view'; ta.hidden = m !== 'edit';
   }
-  const fb = h('textarea', { rows: 3, placeholder: '写下你的修改意见，AI 会带着意见重做上一步' });
-  const fbBox = h('div', { class: 'field', hidden: true }, h('span', {}, '修改意见'), fb);
-  const redoBtn = h('button', { class: 'btn', onclick: () => {
-    if (fbBox.hidden) { fbBox.hidden = false; fb.focus(); redoBtn.textContent = '发送意见并重做'; return; }
+  const fb = h('textarea', { rows: 3, placeholder: '写下你的修改意见，AI 会带着意见重做' });
+  // 多个退回点：写完意见后选退回到哪里
+  const sendBtns = redo.map((r) => h('button', { class: 'btn', onclick: () => {
     if (!fb.value.trim()) { fb.focus(); return; }
-    respond(id, { decision: 'r', feedback: fb.value.trim() });
-  } }, '提意见重做');
+    respond(id, { decision: 'r', to: r.to, feedback: fb.value.trim() });
+  } }, redo.length > 1 ? `发送意见：${r.label}` : '发送意见并重做'));
+  const fbBox = h('div', { class: 'field', hidden: true }, h('span', {}, '修改意见'), fb, redo.length > 1 ? h('div', { class: 'row', style: 'gap:8px;margin-top:8px' }, ...sendBtns) : null);
+  const redoBtn = redo.length ? h('button', { class: 'btn', onclick: () => {
+    if (fbBox.hidden) { fbBox.hidden = false; fb.focus(); if (redo.length > 1) redoBtn.hidden = true; else redoBtn.textContent = '发送意见并重做'; return; }
+    sendBtns[0].click();
+  } }, '提意见重做') : null;
   const approveBtn = h('button', { class: 'btn you', onclick: () => respond(id, edited ? { decision: 'e', content: ta.value } : { decision: 'y' }) }, '通过');
   return openModal({
     title: `拍板：${p.title}`, icon: youIcon('✋'), wide: true, closable: false,
-    body: [h('div', { class: 'row between' }, h('p', { class: 'hint' }, '可以直接通过、在"编辑"里改完再通过，或者提意见让 AI 重做。'), seg), viewBox, ta, fbBox],
+    body: [h('div', { class: 'row between' }, h('p', { class: 'hint' }, editable ? '可以直接通过、在"编辑"里改完再通过，或者提意见让 AI 重做。' : '可以直接通过，或者提意见并选择退回到哪一步重做。'), seg), viewBox, ta, fbBox],
     footer: [h('div', { class: 'left' }, h('button', { class: 'btn danger', onclick: async () => { const ok = await dialog({ title: '终止整个工作流？', buttons: [{ label: '取消', value: false }, { label: '终止', value: true, cls: 'primary' }] }); if (ok) respond(id, { decision: 'n' }); } }, '终止')), redoBtn, approveBtn],
   });
 }

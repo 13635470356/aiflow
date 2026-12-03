@@ -2,8 +2,10 @@
 // 全部整理到 runDir/inputs/，生成 INDEX.md，并在需求后面附上一段说明，所有子 agent 都能看到。
 // 取不到的内容不会让流程失败：会在说明里写明，请子 agent 用它自己的 MCP / 工具去访问。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { spawn } from 'node:child_process';
 
 const rel = (cwd, p) => path.relative(cwd, p).split(path.sep).join('/');
 const safe = (s) => String(s).replace(/[\\/:*?"<>|\s]+/g, '_').replace(/_+/g, '_').slice(0, 80) || 'file';
@@ -110,11 +112,36 @@ export function htmlToMd(html) {
   return s.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+/** 用 curl 取网页（curl 会读 HTTPS_PROXY / NO_PROXY 代理设置，Node 的 fetch 不读）。返回 Response */
+function curlFetch(url, headers = {}, ms) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aiflow-curl-'));
+  const body = path.join(tmp, 'body'), hdr = path.join(tmp, 'headers');
+  // 请求头写进文件，令牌不出现在进程命令行里
+  fs.writeFileSync(hdr, Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\n'));
+  return new Promise((resolve, reject) => {
+    const child = spawn('curl', ['-sS', '-L', '--max-time', String(Math.ceil(ms / 1000)), '-H', `@${hdr}`, '-o', body, '-w', '%{http_code}\\n%{content_type}', url], { windowsHide: true });
+    let out = '', err = '';
+    child.stdout.on('data', (c) => { out += c; });
+    child.stderr.on('data', (c) => { err += c; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      try {
+        if (code !== 0) return reject(new Error(`curl 失败：${err.trim() || `退出码 ${code}`}`));
+        const [status, type] = out.split('\n');
+        resolve(new Response(fs.readFileSync(body), { status: Number(status), headers: type ? { 'content-type': type } : {} }));
+      } catch (e) { reject(e); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+    });
+  });
+}
+
 async function fetchWithTimeout(url, opts = {}, ms = 20000) {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(), ms);
   try { return await fetch(url, { ...opts, signal: ac.signal, redirect: 'follow' }); }
-  finally { clearTimeout(t); }
+  catch (e) {
+    // 直连失败或超时（如需要走代理的网络）：改用 curl 再试一次
+    try { return await curlFetch(url, opts.headers, ms); } catch { throw e; }
+  } finally { clearTimeout(t); }
 }
 
 // ───────── Confluence ─────────
@@ -135,13 +162,16 @@ async function fetchConfluence(url, conf, dir) {
 }
 
 // ───────── Figma ─────────
+// 令牌：设置里填的优先，其次环境变量
+const figmaToken = (conf) => conf?.token || process.env.FIGMA_ACCESS_TOKEN || process.env.FIGMA_TOKEN || '';
 async function fetchFigma(url, conf, dir) {
-  if (!conf?.token) throw new Error('未配置 Figma 个人访问令牌（桌面版：设置 → 集成）');
+  const token = figmaToken(conf);
+  if (!token) throw new Error('未配置 Figma 个人访问令牌（桌面版：设置 → 集成，或环境变量 FIGMA_ACCESS_TOKEN）');
   const m = url.match(/figma\.com\/(?:file|design|proto|board)\/([A-Za-z0-9]+)/);
   if (!m) throw new Error('无法识别 Figma 文件');
   const key = m[1];
   const nodeParam = new URL(url).searchParams.get('node-id');
-  const headers = { 'X-Figma-Token': conf.token };
+  const headers = { 'X-Figma-Token': token };
   const api = async (p) => {
     const r = await fetchWithTimeout(`https://api.figma.com/v1${p}`, { headers }, 60000);
     if (!r.ok) throw new Error(`Figma 返回 HTTP ${r.status}${r.status === 403 ? '（令牌无效或无权访问此文件）' : ''}`);
@@ -221,10 +251,39 @@ export function linkKind(url, integrations = {}) {
   return 'web';
 }
 const KIND_LABEL = { figma: 'Figma 原型', confluence: 'Confluence 文档', web: '网页' };
+
+// ───────── 从需求文字 / 需求文档里找 Figma、Confluence 链接 ─────────
+// 链接里的中文一般已经百分号编码，遇到非 ASCII 字符（中文标点、紧跟的中文正文）就截断
+const URL_RE = /https?:\/\/[^\s<>"'`)\]\u0080-￿]+/g;
+// 需求文字里引用的本地文档（如 G:\需求\PRD.md）
+const LOCAL_DOC_RE = /[A-Za-z]:[\\/][^\s"'<>|*?，。；）)】]+?\.(?:md|markdown|txt|docx)(?![\w.])/gi;
+/** 读出文档文字（docx 转文字），读不了返回空串 */
+function docText(file) {
+  try {
+    if (/\.docx$/i.test(file)) return docxToMd(fs.readFileSync(file));
+    return fs.statSync(file).size > 5 * 1024 * 1024 ? '' : fs.readFileSync(file, 'utf8');
+  } catch { return ''; }
+}
+// 同一个链接只保留一次：去掉末尾标点和 Figma 的 t= 分享参数
+function normLink(raw) {
+  const u = raw.replace(/[.,;:!?]+$/, '');
+  try { const x = new URL(u); x.searchParams.delete('t'); return x.toString(); } catch { return u; }
+}
+/** 文本里需要自动获取的链接（Figma / Confluence；普通网页不自动抓） */
+function autoLinksIn(text, integrations) {
+  return [...new Set((String(text).match(URL_RE) || []).map(normLink))].filter((u) => linkKind(u, integrations) !== 'web');
+}
+/** 需求文字本身及其引用的本地文档里的自动链接 */
+function autoLinksOfTask(task, integrations) {
+  const docs = [...new Set(String(task || '').match(LOCAL_DOC_RE) || [])].filter((f) => fs.existsSync(f));
+  return [...new Set([task, ...docs.map(docText)].flatMap((t) => autoLinksIn(t, integrations)))];
+}
+/** 需求里有没有需要自动获取的链接（决定是否要整理素材） */
+export function hasAutoLinks(task, cfg = {}) { return autoLinksOfTask(task, cfg.integrations).length > 0; }
 const FILE_KIND = (ext) => ({ '.png': '图片', '.jpg': '图片', '.jpeg': '图片', '.gif': '图片', '.webp': '图片', '.svg': '图片', '.pdf': 'PDF', '.md': 'Markdown', '.txt': '文本', '.docx': 'Word', '.pptx': 'PPT', '.xlsx': 'Excel', '.csv': 'CSV', '.json': 'JSON', '.html': 'HTML' }[ext] || '文件');
 
 /** 整理需求素材。返回 { items, section, indexFile } */
-export async function prepareInputs({ runDir, cwd, files = [], links = [], cfg = {}, ui }) {
+export async function prepareInputs({ runDir, cwd, task = '', files = [], links = [], cfg = {}, ui }) {
   const dir = path.join(runDir, 'inputs');
   fs.mkdirSync(dir, { recursive: true });
   const items = [];
@@ -253,9 +312,17 @@ export async function prepareInputs({ runDir, cwd, files = [], links = [], cfg =
     items.push(item);
   }
 
-  for (const url of links) {
+  // 需求文字、引用的本地文档、上传文件转出的文字里的 Figma / Confluence 链接，也自动获取
+  const given = new Set(links.map(normLink));
+  const found = [...new Set([
+    ...autoLinksOfTask(task, cfg.integrations),
+    ...items.flatMap((it) => it.files.filter((f) => /\.(md|markdown|txt)$/i.test(f)).flatMap((f) => autoLinksIn(docText(f), cfg.integrations))),
+  ])].filter((u) => !given.has(u));
+  if (found.length) say('info', `从需求里识别到 ${found.length} 个链接，自动获取：${found.join('、')}`);
+
+  for (const url of [...links, ...found]) {
     const kind = linkKind(url, cfg.integrations);
-    const item = { type: 'link', url, kind: KIND_LABEL[kind], files: [] };
+    const item = { type: 'link', url, kind: KIND_LABEL[kind], files: [], auto: found.includes(url) || undefined };
     try {
       say('info', `正在获取 ${KIND_LABEL[kind]}：${url}`);
       const r = kind === 'figma' ? await fetchFigma(url, cfg.integrations?.figma, dir)
@@ -274,6 +341,7 @@ export async function prepareInputs({ runDir, cwd, files = [], links = [], cfg =
     const head = it.type === 'file' ? `- 【${it.kind || '文件'}】${it.name}` : `- 【${it.kind}】${it.name || it.url}${it.name ? `（${it.url}）` : ''}`;
     const lines = [head, ...it.files.map((f) => `  - ${rel(cwd, f)}`)];
     if (it.error) lines.push(`  - ⚠ 未能自动获取（${it.error}）：请用你自己的工具（MCP / 浏览）访问上面的链接；无法访问就在结果里说明`);
+    if (it.error && /figma\.com/.test(it.url || '') && process.env.FIGMA_ACCESS_TOKEN) lines.push('  - Figma MCP 未授权时，可以用环境变量 FIGMA_ACCESS_TOKEN 调 Figma REST API（请求头 X-Figma-Token）读取原型，不要因此停下来提问');
     if (it.note) lines.push(`  - 说明：${it.note}`);
     return lines.join('\n');
   };

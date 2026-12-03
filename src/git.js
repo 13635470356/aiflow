@@ -60,9 +60,9 @@ export function removeWorktree(cwd, dir, branch) {
   if (branch) git(cwd, ['branch', '-D', branch]);
 }
 
-/** 提交 worktree 里的全部改动；没有改动返回 false */
+/** 提交 worktree 里的全部改动（不含 OMC 的状态目录 .omc/）；没有改动返回 false */
 export function commitAll(dir, message) {
-  must(git(dir, ['add', '-A']), '暂存改动');
+  must(git(dir, ['add', '-A', '--', '.', ':(exclude).omc']), '暂存改动');
   if (git(dir, ['diff', '--cached', '--quiet']).code === 0) return false;
   must(git(dir, ['commit', '-q', '--no-verify', '-m', message], { env: IDENTITY }), '提交改动');
   return true;

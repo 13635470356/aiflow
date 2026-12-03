@@ -2,7 +2,8 @@
 // 所有显示与交互都通过 ui 适配器完成（见 ui-cli.js / desktop/ui-gui.js）：
 //   显示：ui.event(type, data)   type: run-start | step | skip | info | tool-start | tool-line | tool-use | tool-meta | tool-done | done | error
 //   交互（均为 async）：
-//     ui.approve({stepId,title,content,file})       → {decision:'y'|'e'|'r'|'n', content?, feedback?}
+//     ui.approve({stepId,title,content,file,editable,redo:[{to,label}]})
+//                                                   → {decision:'y'|'e'|'r'|'n', content?, feedback?, to?}（to：redo 里选的退回点）
 //     ui.answer({tool,stepId,questions})            → 文本，'auto' 表示按它的推荐
 //     ui.confirm({question})                        → boolean
 //     ui.choose({question, options:[{key,label}]})  → key
@@ -14,13 +15,15 @@
 //     roles/tools + prompt           多个工具做同一件事（只读，交叉验证）
 //     steps + isolation:"worktree"   多个不同的步骤同时做，各自在独立 git worktree 里改代码，完成后合并回工作区
 // 通用字段：id, title, when, role|tool, prompt, mode(read|edit), timeoutMin, ask, maxAsks, use, args, dirs（额外代码目录）, artifact（产出物名称）
+//   expect: { includes, minChars } 后台步骤的输出校验，不合格自动重跑一次（防止把进度说明当成交付物）
+// 工作流字段 autoAfter: 顶层步骤 id。这一步通过后进入"自动执行阶段"：不再提问、不再拍板，一律按默认处理并记录
 // 额外代码目录 = 工作流 dirs + 运行时 inputs.dirs + 步骤 dirs：通过工具的 dirArgs 授权访问，并写进提示词
 import fs from 'node:fs';
 import path from 'node:path';
 import { toolDef, HOME_DIR } from './config.js';
 import { runStreaming, gitChanged } from './proc.js';
 import * as G from './git.js';
-import { prepareInputs } from './inputs.js';
+import { prepareInputs, hasAutoLinks } from './inputs.js';
 import { checkPostOptions, runPostActions } from './postrun.js';
 
 // ───────── 模板与条件 ─────────
@@ -35,14 +38,18 @@ const promptText = (p) => (Array.isArray(p) ? p.join('\n') : p || '');
 /** 步骤提示词 = prompt + use 提示（让子 agent 主动使用它自己的 skill / 斜杠命令 / MCP） */
 function stepPrompt(step, ctx) {
   let p = render(promptText(step.prompt), ctx);
-  if (step.use?.length) p += `\n\n【本步骤请优先使用你已安装的以下能力（skill / 斜杠命令 / 子代理 / MCP 工具），没有则说明后用常规方式完成】\n- ${step.use.join('\n- ')}`;
+  if (step.use?.length) p += `\n\n【建议用到的能力】本步骤建议使用你已安装的以下能力（skill / 斜杠命令 / 子代理 / MCP 工具），没有就用常规方式完成；其他已安装的能力照常按需使用，不受此限制：\n- ${step.use.join('\n- ')}`;
   return p;
 }
+
+/** 无人值守或已进入自动执行阶段：需要你决定的地方一律按默认处理 */
+const unattended = (env) => env.autoApprove || env.quiet;
 
 export function evalExpr(expr, ctx, cwd) {
   const helpers = {
     task: ctx.task,
     iter: ctx.iter,
+    redo: ctx.redoTo || '',
     output: (id) => ctx.steps[id]?.output ?? '',
     has: (id, text) => (ctx.steps[id]?.output ?? '').includes(text),
     ran: (id) => id in ctx.steps,
@@ -56,7 +63,7 @@ async function checkWhen(step, ctx, env) {
   if (!step.when) return true;
   let ok;
   // 无人值守（自动通过）时，需要你确认的可选步骤一律跳过
-  if (step.when.startsWith('confirm:')) ok = env.autoApprove ? false : await env.ui.confirm({ question: step.when.slice(8), stepId: step.id });
+  if (step.when.startsWith('confirm:')) ok = unattended(env) ? false : await env.ui.confirm({ question: step.when.slice(8), stepId: step.id });
   else ok = evalExpr(step.when, ctx, env.cwd);
   if (!ok) env.ui.event('skip', { stepId: step.id, when: step.when });
   return ok;
@@ -192,6 +199,30 @@ const ASK_PROTOCOL = `
 [[/ASK]]
 需求方回答后，你会收到附带回答的同一任务。没有必须确认的问题就直接完成任务，不要输出 [[ASK]]。`;
 
+// 所有后台调用都附加：一次性运行，进程结束就收结果，后台任务的结果收不回来
+const HEADLESS_RULES = `
+
+---
+【运行方式】这是一次性的非交互运行，你这一轮结束时的最终回复就是交给主控的结果：
+- 不要使用后台任务或后台子代理；派出的子代理必须等它返回后再继续；
+- 最终回复必须是本步骤要求的完整交付物本身，不能是进度说明或"稍后给出"之类的话。`;
+
+// 自动执行阶段（方案已拍板）：不提问，按默认处理并留痕
+const QUIET_RULES = `
+
+---
+【自动执行阶段】方案已经由需求方拍板，执行过程中不要再向需求方提问。遇到不确定或方案没写到的地方，按最合理的默认做法继续，并把"问题 / 你的处理方式 / 理由"追加到 docs/aiflow/ISSUES.md（没有就新建），最终回复里也列出这些条目。`;
+
+/** 输出是否满足步骤的 expect 约定；返回不合格原因，合格返回空串 */
+function checkExpect(expect, out) {
+  if (!expect) return '';
+  const inc = [].concat(expect.includes || []);
+  const miss = inc.filter((s) => !out.includes(s));
+  if (miss.length) return `缺少约定的内容：${miss.join('、')}`;
+  if (expect.minChars && out.length < expect.minChars) return `内容过短（${out.length} 字，至少 ${expect.minChars} 字）`;
+  return '';
+}
+
 async function callOnce(toolId, prompt, env, info) {
   const { cfg, cwd, runDir, dryRun, ui } = env;
   const def = toolDef(cfg, toolId);
@@ -240,7 +271,7 @@ async function callOnce(toolId, prompt, env, info) {
     : handle;
   const t0 = Date.now();
   const res = await runStreaming(exe, args, {
-    stdin, cwd, onLine, signal: env.signal, cliSigint: env.cli,
+    stdin, cwd, onLine, signal: env.signal, cliSigint: env.cli, env: def.env,
     timeoutMs: (info.timeoutMin ?? cfg.defaultTimeoutMin) * 60000,
   }).finally(() => rawLog && new Promise((r) => rawLog.end(r)));
   if (env.signal?.aborted) throw new Error('已停止');
@@ -260,20 +291,31 @@ async function callOnce(toolId, prompt, env, info) {
 function withLock(env, fn) { const r = env.askQ.p.then(fn); env.askQ.p = r.catch(() => {}); return r; }
 
 async function callTool(toolId, basePrompt, env, info) {
-  const useAsk = info.ask ?? env.wf.askUser ?? true;
+  const useAsk = !env.quiet && (info.ask ?? env.wf.askUser ?? true);
   const dirs = info.dirs || env.dirs;
-  const prompt = basePrompt + dirsNote(dirs, env) + (useAsk ? ASK_PROTOCOL : '');
+  const prompt = basePrompt + dirsNote(dirs, env) + HEADLESS_RULES + (env.quiet ? QUIET_RULES : useAsk ? ASK_PROTOCOL : '');
   const qa = [];
-  let retry = 0;
+  // 两种自动重跑各一次：输出不合格（带提醒重跑）、自动执行阶段的执行失败
+  let retry = 0, retriedBad = false, retriedFail = false, note = '';
   for (let round = 0; ; round++) {
-    const { out, ok, err } = await callOnce(toolId, prompt + (qa.length ? `\n\n【需求方已回答的问题】\n${qa.join('\n\n')}` : ''), env, { ...info, dirs, round, retry });
+    const { out, ok: ran, err } = await callOnce(toolId, prompt + note + (qa.length ? `\n\n【需求方已回答的问题】\n${qa.join('\n\n')}` : ''), env, { ...info, dirs, round, retry });
+    const asked = useAsk && out.match(/\[\[ASK\]\]([\s\S]*?)(\[\[\/ASK\]\]|$)/);
+    // 输出校验：提问不算交付物，不校验
+    const bad = ran && !asked ? checkExpect(info.expect, out) : '';
+    const ok = ran && !bad;
     if (!ok) {
-      // 子 agent 失败（报错/超时/无输出）不能把报错当成结果继续往下传
-      const why = (err || out || '无输出').slice(-300);
-      env.ui.event('info', { level: 'err', text: `[${toolId}] 执行失败：${why}` });
+      // 子 agent 失败（报错/超时/无输出/输出不合格）不能把它当成结果继续往下传
+      const why = bad || (err || out || '无输出').slice(-300);
+      env.ui.event('info', { level: 'err', text: `[${toolId}] ${bad ? '输出不合格' : '执行失败'}：${why}` });
+      if (bad ? !retriedBad : env.quiet && !retriedFail) {
+        if (bad) { retriedBad = true; note = `\n\n【注意】你上一次的最终回复不合格（${bad}）。这次必须在最终回复里输出完整的交付物本身。`; }
+        else retriedFail = true;
+        env.log.push({ step: info.stepId, tool: toolId, failed: why, decision: 'auto-retry', at: new Date().toISOString() });
+        retry++; round--; continue;
+      }
       if (env.autoApprove) throw new Error(`${toolId} 在步骤"${info.title}"执行失败：${why}`);
       const a = await withLock(env, () => env.ui.choose({
-        question: `${toolId} 在步骤"${info.title}"执行失败：${why}`,
+        question: `${toolId} 在步骤"${info.title}"${bad ? '输出不合格' : '执行失败'}：${why}`,
         options: [{ key: 'r', label: '重试' }, { key: 'c', label: '忽略，把这次输出当作结果继续' }, { key: 'n', label: '终止' }], stepId: info.stepId,
       }));
       env.log.push({ step: info.stepId, tool: toolId, failed: why, decision: a, at: new Date().toISOString() });
@@ -282,9 +324,8 @@ async function callTool(toolId, basePrompt, env, info) {
       if (a === 'r') { retry++; round--; continue; }
       return out;
     }
-    const m = useAsk && out.match(/\[\[ASK\]\]([\s\S]*?)(\[\[\/ASK\]\]|$)/);
-    if (!m) return out;
-    const questions = m[1].trim();
+    if (!asked) return out;
+    const questions = asked[1].trim();
     if (env.autoApprove || round >= (info.maxAsks ?? 5)) {
       qa.push('需求方让你按自己的推荐方案决定，不要再提问。');
       env.ui.event('info', { level: 'dim', text: `[${toolId}] 有提问，按它的推荐继续` });
@@ -464,7 +505,8 @@ async function resolveConflicts(step, lane, conflicts, mergeDir, ctx, env) {
   const { ui } = env;
   for (let attempt = 1; ; attempt++) {
     if (env.autoApprove && attempt > 2) throw Object.assign(new Error(`无人值守模式下两次都没能解决合并冲突，worktree 已保留：${mergeDir}`), { keepWorktrees: true });
-    const a = env.autoApprove ? 'a' : await ui.choose({
+    // 自动执行阶段：前两次交给主工具，还解决不了就是故障，问你
+    const a = unattended(env) && attempt <= 2 ? 'a' : await ui.choose({
       question: `合并"${lane.step.title || lane.step.id}"时有 ${conflicts.length} 个文件冲突：${conflicts.join('、')}`,
       options: [{ key: 'a', label: '让主工具解决冲突' }, { key: 'm', label: '我手动解决' }, { key: 'n', label: '终止' }],
       path: mergeDir, stepId: step.id,
@@ -491,8 +533,23 @@ async function runSteps(steps, ctx, env, depth = 0, start = 0) {
     // 记下正在跑的顶层步骤：失败后"继续执行"从这里开始
     if (depth === 0) { env.next = steps[i].id; saveRun(env); }
     const r = await runOne(steps[i], ctx, env, depth, false, steps);
-    if (r?.jump != null) i = r.jump - 1;
+    if (r?.jump != null) { i = r.jump - 1; continue; }
+    // 指定的拍板通过后进入自动执行阶段
+    if (depth === 0 && steps[i].id === env.wf.autoAfter && !env.quiet) {
+      env.quiet = true;
+      env.ui.event('info', { level: 'ok', text: '方案已拍板，进入自动执行阶段：之后不再向你提问或请你拍板，遇到问题按默认处理并记录到 docs/aiflow/ISSUES.md' });
+    }
   }
+}
+
+/** 在整个工作流里按 id 找步骤（含嵌套） */
+function findStep(steps, id) {
+  for (const s of steps || []) {
+    if (s.id === id) return s;
+    const sub = findStep(s.steps, id);
+    if (sub) return sub;
+  }
+  return null;
 }
 
 /** 执行单个步骤。返回 { jump } 表示跳回到同层某一步（拍板时选择重做） */
@@ -505,7 +562,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     if (!(await checkWhen(step, ctx, env))) { env.log.push({ step: step.id, skipped: true }); return; }
   }
   const warn = (t) => ui.event('info', { level: 'warn', text: t });
-  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args,
+  const info = { stepId: step.id, title: step.title || step.id, role: step.role, mode: step.mode || 'read', timeoutMin: step.timeoutMin, ask: step.ask, maxAsks: step.maxAsks, extraArgs: step.args, expect: step.expect,
     iter: ctx.iter, iterTag: iterTag(ctx), dirs: uniqDirs([...env.dirs, ...resolveDirs(step.dirs, env.rootCwd, ctx)]) };
 
   if (type === 'agent') {
@@ -532,35 +589,49 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
     ctx.steps[step.id] = { output: out, outputs: { interactive: out } };
     artifactFromOutput(env, step, out);
   } else if (type === 'approve') {
-    const file = path.join(env.runDir, `${step.review}.md`);
-    const content = ctx.steps[step.review]?.output ?? '';
+    // review 可以是一个步骤，也可以是多个（合在一起给你看，只能整体通过或退回，不能直接编辑）
+    const reviews = [].concat(step.review);
+    const multi = reviews.length > 1;
+    const one = reviews[0];
+    const file = path.join(env.runDir, `${multi ? step.id : one}.md`);
+    const content = multi
+      ? reviews.map((id) => `# 〔${findStep(env.wf.steps, id)?.title || id}〕\n\n${ctx.steps[id]?.output ?? '(本次没有产出)'}`).join('\n\n---\n\n')
+      : ctx.steps[one]?.output ?? '';
     fs.writeFileSync(file, content);
-    const res = env.autoApprove ? { decision: 'y' } : await ui.approve({ stepId: step.id, title: step.title || step.id, review: step.review, content, file });
+    // 退回点：redo 列表（可多选一）；没写时退回到被审步骤
+    const redo = step.redo || (multi ? [] : [{ to: one, label: '重做' }]);
+    const res = unattended(env) ? { decision: 'y' }
+      : await ui.approve({ stepId: step.id, title: step.title || step.id, review: one, content, file, editable: !multi, redo: redo.map(({ to, label }) => ({ to, label })) });
     if (res.decision === 'n') { done('failed'); throw new Error('已被你终止'); }
-    if (res.decision === 'e') {
+    if (res.decision === 'e' && !multi) {
       const edited = res.content ?? fs.readFileSync(file, 'utf8');
       fs.writeFileSync(file, edited);
-      (ctx.steps[step.review] ||= { outputs: {} }).output = edited;
-      const target = siblings?.find((s) => s.id === step.review);
+      (ctx.steps[one] ||= { outputs: {} }).output = edited;
+      const target = siblings?.find((s) => s.id === one);
       if (target) artifactFromOutput(env, target, edited);
       ui.event('info', { level: 'ok', text: '已采用你修改后的版本' });
     }
     if (res.decision === 'r') {
-      const back = siblings ? siblings.findIndex((s) => s.id === step.review) : -1;
-      if (back < 0) throw new Error(`approve 的 review 目标 ${step.review} 必须在同一层步骤里`);
+      const to = res.to || redo[0]?.to;
+      const back = siblings && to ? siblings.findIndex((s) => s.id === to) : -1;
+      if (back < 0) throw new Error(`approve 的退回目标 ${to || '(未配置)'} 必须在同一层步骤里`);
       ctx.feedback = res.feedback || '';
-      env.log.push({ step: step.id, decision: 'redo', feedback: ctx.feedback, at: new Date().toISOString() });
+      ctx.redoTo = to;
+      env.log.push({ step: step.id, decision: 'redo', to, feedback: ctx.feedback, at: new Date().toISOString() });
       saveRun(env);
       done('redo');
       return { jump: back };
     }
     ctx.feedback = '';
+    ctx.redoTo = '';
     env.log.push({ step: step.id, decision: res.decision === 'e' ? 'edited' : 'approved', at: new Date().toISOString() });
     saveRun(env);
   } else if (type === 'write') {
     const dest = path.resolve(env.cwd, render(step.to, ctx));
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, ctx.steps[step.from]?.output ?? '');
+    // from 可以是多个步骤：取第一个有内容的
+    const src = [].concat(step.from).find((id) => ctx.steps[id]?.output?.trim());
+    fs.writeFileSync(dest, src ? ctx.steps[src].output : '');
     ui.event('info', { level: 'ok', text: `已写入 ${relPath(env.cwd, dest)}`, file: dest });
     if (step.artifact) addArtifact(env, { title: step.artifact, file: dest, stepId: step.id });
   } else if (type === 'loop') {
@@ -573,7 +644,7 @@ async function runOne(step, ctx, env, depth, inLane = false, siblings = null) {
       await runSteps(step.steps, ctx, env, depth + 1);
       if (step.until && evalExpr(step.until, ctx, env.cwd)) { ui.event('info', { level: 'ok', text: `满足结束条件（${step.until}）` }); break; }
       if (k >= max) {
-        const a = env.autoApprove ? 'a' : await ui.choose({
+        const a = unattended(env) ? 'a' : await ui.choose({
           question: `已到最大轮数 ${max}，仍未满足（${step.until}）`,
           options: [{ key: 'c', label: '再来一轮' }, { key: 'a', label: '接受现状继续' }, { key: 'n', label: '终止' }], stepId: step.id,
         });
@@ -601,7 +672,7 @@ function legacyNext(run, wf) {
   for (const l of run.log || []) {
     const k = ids.indexOf(l.step);
     if (k < 0) continue;
-    if (l.decision === 'redo') { const back = ids.indexOf(wf.steps[k].review); if (back >= 0) next = back; }
+    if (l.decision === 'redo') { const back = ids.indexOf(l.to || wf.steps[k].review); if (back >= 0) next = back; }
     else if (l.skipped || (!l.tool && !l.decision)) next = k + 1;
   }
   return next;
@@ -729,6 +800,9 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     // 续跑产生的提示词/输出文件带 .c<第几次续跑>，不覆盖原来的
     env.fileTag = `.c${env.log.filter((l) => l.resumed).length + 1}`;
     env.log.push({ resumed: true, from: plan.step.id, adopted: !!resume.adopt, autoApprove, at: new Date().toISOString() });
+    // 从自动执行阶段里继续：仍然不打扰
+    const qi = wf.autoAfter ? wf.steps.findIndex((s) => s.id === wf.autoAfter) : -1;
+    env.quiet = qi >= 0 && plan.index + (resume.adopt ? 1 : 0) > qi;
   }
   ui.event('run-start', { workflow: wfName, main: cfg.main, runDir, task: env.task, runId, resumed: !!plan });
   saveRun(env);
@@ -752,8 +826,9 @@ export async function runWorkflow(wf, { task, inputs, cfg, cwd, ui, dryRun = fal
     if (env.dirs.length) ui.event('info', { level: 'info', text: `额外代码目录：${env.dirs.join('、')}` });
     if (!dryRun) checkPostOptions(env);
     saveRun(env);
-    if (!plan && inputs && (inputs.files?.length || inputs.links?.length)) {
-      const r = await prepareInputs({ runDir, cwd, files: inputs.files || [], links: inputs.links || [], cfg, ui });
+    // 需求文字或其中引用的本地文档里有 Figma / Confluence 链接时，也自动整理素材
+    if (!plan && (inputs?.files?.length || inputs?.links?.length || hasAutoLinks(task, cfg))) {
+      const r = await prepareInputs({ runDir, cwd, task, files: inputs?.files || [], links: inputs?.links || [], cfg, ui });
       env.inputs = r.items;
       ctx.task = `${task}\n\n${r.section}`;
       addArtifact(env, { title: '需求素材', file: r.indexFile, stepId: '_inputs' });

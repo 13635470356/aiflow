@@ -64,15 +64,19 @@ Windows 上可能遇到的问题：
 | Word / PPT / Excel | 复制一份，并转成同名 `.md` 文字（文件里的图片不提取） |
 | PDF / 图片 / 文本 | 原样复制，子 agent 用自己的 Read 工具查看 |
 | Confluence 链接 | 在“设置 → 集成”填了令牌后，自动拉取页面正文转成 Markdown。云版填邮箱加 API token，内网版只填个人访问令牌 |
-| Figma 链接 | 填了个人访问令牌后，把画板导出为 PNG 并提取界面文字；链接带 `node-id` 时只导出那个节点，最多 12 个画板 |
+| Figma 链接 | 有个人访问令牌时（“设置 → 集成”里填的优先，没填就用环境变量 `FIGMA_ACCESS_TOKEN` / `FIGMA_TOKEN`），把画板导出为 PNG 并提取界面文字；链接带 `node-id` 时只导出那个节点，最多 12 个画板 |
 | 其他网页 | 抓取正文 |
 
-取不到的链接（没配令牌、需要登录、网络不通）不会让流程失败：链接会写进素材清单，并要求子 agent 用它自己的 MCP（比如 Figma、Atlassian MCP）去访问。素材保存在 `.aiflow\runs\<时间>\inputs\`，清单是这个目录里的 `INDEX.md`。令牌只保存在本机的 config.json 里。
+**需求里写到的链接也会自动获取**：需求文字、需求里引用的本地文档（如 `G:\需求\PRD.md`，支持 .md / .txt / .docx）、上传文件转出的文字里出现的 Figma 和 Confluence 链接，不用再手动添加。普通网页链接不会自动抓。
+
+直连失败或超时（比如需要走代理的网络）时，会改用系统自带的 curl 再试一次。curl 会读取 `HTTPS_PROXY` / `NO_PROXY` 代理设置，Node 自带的请求不会。
+
+取不到的链接（没配令牌、需要登录、网络不通）不会让流程失败：链接会写进素材清单，并要求子 agent 用它自己的 MCP（比如 Figma、Atlassian MCP）去访问。注意 Claude 的官方 Figma 插件走 OAuth 登录，不读取 `FIGMA_ACCESS_TOKEN`，需要在交互式 claude 里运行 `/mcp` 登录一次；设置了环境变量时，素材清单会提示子 agent 改用令牌调 Figma REST API。素材保存在 `.aiflow\runs\<时间>\inputs\`，清单是这个目录里的 `INDEX.md`。令牌只保存在本机的 config.json 里。
 
 每次运行结束后会得到这些产出物，桌面版在“📄 成果”标签页和“记录”页里查看：
 
-- **需求定稿**：`docs/aiflow/SPEC.md`，你拍板通过的版本。
-- **实施方案**：`docs/aiflow/PLAN.md`。
+- **需求规格 / 需求定稿**：`docs/aiflow/SPEC.md`。
+- **实施方案**：`docs/aiflow/PLAN.md`；team 工作流还有**设计稿** `docs/aiflow/DESIGN.md`、**接口约定** `docs/aiflow/API.md`，以及执行阶段按默认处理的问题清单 `docs/aiflow/ISSUES.md`。
 - **代码检查报告**：最后一轮审核的结果。
 - **代码变更**：和运行前的工作区对比得到的完整 diff，不包含你运行前就有的改动；只在 git 仓库里生成。
 - **提交与 Jira 回写**：开启“完成后”的提交或回写时生成，见“完成后自动提交与回写 Jira”。
@@ -102,10 +106,10 @@ Windows 上可能遇到的问题：
 
 ## 前后端并行开发（git worktree 隔离）
 
-`default` 和 `omc` 工作流里，后端和前端两个实现步骤会同时运行，各自在独立的 git worktree 里改代码，互不干扰：
+`default` 和 `team` 工作流里，后端和前端两个实现步骤会同时运行，各自在独立的 git worktree 里改代码，互不干扰：
 
 1. 给当前工作区拍一个快照。快照包含你未提交的改动和新文件，但不动你的分支和暂存区。
-2. 每个子步骤在 `.aiflow/worktrees/` 下的独立副本里开发，需求素材也会带进去。
+2. 每个子步骤在 `.aiflow/worktrees/` 下的独立副本里开发，需求素材也会带进去。子步骤产生的 OMC 状态目录 `.omc/` 不会被合并回来。
 3. 都完成后，在一个单独的集成副本里依次合并。遇到冲突会弹窗让你选：让主工具解决、自己手动解决（可以点“打开文件夹”），或终止。
 4. 合并结果以未提交改动的形式应用回你的工作区，临时副本和分支自动删除。
 
@@ -285,22 +289,28 @@ aiflow schedule rm|enable|disable <id>
 三种用法，按控制力度从弱到强：
 
 1. **自动触发**：什么都不配。子 agent 会根据任务自己决定是否用某个 skill，和你平时直接使用时一样。
-2. **`use` 字段点名**：在步骤里写 `"use": ["deep-interview", "用 frontend-design skill 做界面"]`。aiflow 会在提示词末尾加一段“本步骤请优先使用以下能力”。前台、后台都有效。
-3. **斜杠命令开头**：`interactive` 步骤的 `prompt` 以 `/` 开头时（如 `/deep-interview {{task}}`），会原样作为第一条消息发给 CLI，直接进入那个 skill。
+2. **`use` 字段点名**：在步骤里写 `"use": ["deep-interview", "用 frontend-design skill 做界面"]`。aiflow 会在提示词末尾加一段“建议用到以下能力；其他已安装的能力照常按需使用”，不会限制或关掉别的 skill。前台、后台都有效。
+3. **斜杠命令开头**：`prompt` 以 `/` 开头时（如 `/deep-interview {{task}}`），`interactive` 步骤会原样作为第一条消息发给 CLI；后台 claude 步骤（提示词走 stdin）同样会直接进入那个 skill，team 工作流的后端步骤就是用 `/oh-my-claudecode:ralph` 开头。
 
 还可以用步骤的 `args` 字段给这一步追加 CLI 参数，比如只在前端步骤挂一个浏览器 MCP：`"args": ["--mcp-config", ".mcp.frontend.json"]`（参数名以各 CLI 的 `--help` 为准）。
 
 需要知道的限制：后台模式下，那些靠“弹出选项问你”来推进的 skill（比如深度访谈）没法把问题直接弹给你。这类 skill 请放在 `interactive` 步骤里用；后台步骤的问题走 `[[ASK]]` 协议交给你。后台运行 Claude 时，第一行会显示它加载了多少工具、MCP、skill 和插件，之后每次调用 Skill 或工具都会实时打印 `🔧 Skill xxx`，可以确认它确实用上了。
 
+后台模式一轮结束进程就退出，等不到后台任务的结果。所以 aiflow 启动后台 claude 时会设置 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1`（子代理一律前台等待返回），并给所有后台步骤的提示词加上“最终回复必须是完整交付物本身”的约定。
+
 ## 内置工作流
 
-内置三个工作流：`default` 走完整流程，需求定稿和实施方案各拍板一次，前后端在独立 worktree 里并行开发；`omc` 把访谈换成 oh-my-claudecode 的 `/deep-interview`；`quick` 用于小改动。用 `aiflow wf show <名称>` 可以看到当前的分工。
+内置三个工作流：`default` 走完整流程，需求定稿和实施方案各拍板一次，前后端在独立 worktree 里并行开发；`team` 把 oh-my-claudecode 的“深度访谈 → 共识方案 → ralph 执行”三段融进多工具分工；`quick` 用于小改动。用 `aiflow wf show <名称>` 可以看到当前的分工。
 
 &#91;embedded content: default 工作流 · 4 个拍板点，前后端 worktree 并行，含审核循环\]
 
-内置工作流的审核循环按“确认 → 修复 → 审核”排列：第 1 轮只做审核（修复和确认因为还没有审核结论被跳过），之后每轮先按上一轮的审核意见修复，再重新审核。这样最后一次修复也一定会被审核，不会出现“改好了但没人复审，仍记为未达标”的情况。审核结论为 PASS 时循环结束；default / omc 最多修复 3 次（`max: 4`），quick / team 最多修复 2 次（`max: 3`），仍未通过会问你再来一轮、接受现状还是终止。审核提示词要求只把能从代码确认的问题判为 FAIL，需要真实接口数据、浏览器实操等本次无法验证的事项列在【无法验证的风险】里，不影响结论。
+内置工作流的审核循环按“确认 → 修复 → 审核”排列：第 1 轮只做审核（修复和确认因为还没有审核结论被跳过），之后每轮先按上一轮的审核意见修复，再重新审核。这样最后一次修复也一定会被审核，不会出现“改好了但没人复审，仍记为未达标”的情况。审核结论为 PASS 时循环结束；default 最多修复 3 次（`max: 4`），quick / team 最多修复 2 次（`max: 3`），仍未通过会问你再来一轮、接受现状还是终止（team 在自动执行阶段直接接受现状）。审核提示词要求只把能从代码确认的问题判为 FAIL，需要真实接口数据、浏览器实操等本次无法验证的事项列在【无法验证的风险】里，不影响结论。
 
-- **omc**：与 default 相同，但第一步以 `/deep-interview {{task}}` 进入 Claude，访谈结果从 `.omc/specs/` 收集；交叉理解之后由 Codex 做一轮需求审核，审核意见交给主工具写需求定稿；编码步骤用 `use` 要求 Claude 使用 OMC 的执行类 skill。前提是你的 Claude Code 已安装 OMC。
+- **team**（需要你的 Claude Code 装了 OMC）：
+  1. **需求规格**：以 `/oh-my-claudecode:deep-interview {{task}}` 打开 Claude，你直接对话，访谈结果从 `.omc/specs/` 收集，保存为 `docs/aiflow/SPEC.md`。无人值守时跳过访谈，由 Claude 根据需求和素材写规格并列出它的假设。
+  2. **共识方案**（仿 ralplan，最多 3 轮）：Gemini 先独立出一份方案；每轮 Planner（Claude）写或修订实施方案、前端设计稿、前后端接口约定，Architect（Claude）做架构审查和反方论证，Gemini 审交互和文案，Critic（GPT）做对抗审核，给出 `VERDICT: APPROVE` 才结束。
+  3. **你拍板**：一次看方案、设计稿、接口约定和 Critic 结论。提意见时选退回到哪里：“改方案 / 设计稿 / 接口约定”会带着意见重跑共识循环；“需求理解有偏差”会先按意见修订 SPEC.md，再重跑共识循环。重做的结果都会再经 Critic 审核才回到你这里。
+  4. **自动执行**（拍板通过后不再打扰你）：Claude 以 `/oh-my-claudecode:ralph` 写后端，Gemini 写前端，在独立 worktree 里并行；然后 Claude 验收、GPT 审查和修复、自动检查、交付汇报。执行中遇到的问题按默认处理，记录在 `docs/aiflow/ISSUES.md`，汇报里单列。
 - **quick**：claude 实现 → codex 审核 → 你确认，不做访谈和方案。
 - 自定义：`aiflow wf init default` 复制到项目里，改 `roles` 换人，改 `steps` 换流程。
 
@@ -308,7 +318,15 @@ aiflow schedule rm|enable|disable <id>
 
 一个工作流就是一个 JSON 文件：`roles` 决定谁干哪类活，`steps` 决定做什么。查找顺序为：项目 `.aiflow\workflows\` → `%USERPROFILE%\.aiflow\workflows\` → 内置。新建一个文件就多一个工作流。
 
-顶层字段：`name`、`description`、`roles`（角色 → 工具id，`@main` 表示主工具）、`askUser`（后台子 agent 是否可以向你提问，默认 true）、`dirs`（额外代码目录，相对路径以项目文件夹为基准，和运行时添加的代码目录合并）、`steps`。
+顶层字段：`name`、`description`、`roles`（角色 → 工具id，`@main` 表示主工具）、`askUser`（后台子 agent 是否可以向你提问，默认 true）、`dirs`（额外代码目录，相对路径以项目文件夹为基准，和运行时添加的代码目录合并）、`autoAfter`（顶层步骤 id，见下）、`steps`。
+
+`autoAfter`：这个顶层步骤（通常是方案拍板）通过后，进入**自动执行阶段**，之后不再打扰你：
+- 后台子 agent 不再提问，提示词改为“按最合理的默认做法继续，记录到 `docs/aiflow/ISSUES.md`”；
+- `confirm:` 条件一律当作“否”，后面的 `approve` 自动通过；
+- 循环到上限时接受现状，合并冲突交给主工具解决；
+- 子 agent 执行失败时先自动重试一次，还失败才问你（这是故障，不是拍板）。
+
+从这个阶段里“继续执行”失败的运行，仍然按自动执行处理。
 
 ### 步骤类型
 
@@ -317,8 +335,8 @@ aiflow schedule rm|enable|disable <id>
 | `agent` | `role` 或 `tool`、`prompt` | 一个后台子 agent 执行。不写 type 时默认是它 |
 | `parallel` | `roles` 或 `tools`、`prompt` | 多个后台子 agent 同时做同一任务，用于交叉验证。只能只读 |
 | `interactive` | `role` 或 `tool`、`prompt`，可选 `output` | 前台子 agent，你直接对话；退出后收集结果文件 |
-| `approve` | `review`：被审步骤 id | 你拍板。被审步骤必须在同一层 |
-| `write` | `from`、`to` | 把某步结果保存成文件 |
+| `approve` | `review`：被审步骤 id，可选 `redo` | 你拍板。`review` 可以写成数组，几个步骤的结果合在一起给你看（这时不能直接编辑）。`redo` 是退回点列表 `[{ "to": "步骤id", "label": "按钮文字" }]`，提意见时选退回到哪一步，退回目标必须和拍板步骤在同一层；不写时退回到被审步骤 |
+| `write` | `from`、`to` | 把某步结果保存成文件。`from` 可以写成数组，取第一个有内容的步骤 |
 | `loop` | `steps`、`until`，可选 `max`（默认 3） | 重复执行内层步骤，直到 `until` 为真；到上限时问你：再来一轮、接受现状继续，或终止。选“接受现状”（无人值守时自动选它）的运行会记为“完成（未达标）” |
 
 ### 通用字段
@@ -329,7 +347,8 @@ aiflow schedule rm|enable|disable <id>
 | `prompt` | 提示词；写成字符串数组时，每项一行 |
 | `mode` | `read`（默认）或 `edit`（追加该工具的改代码权限参数） |
 | `when` | 条件，不满足就跳过这一步 |
-| `use` | 要求子 agent 优先使用的 skill / 命令 / MCP |
+| `use` | 建议子 agent 使用的 skill / 命令 / MCP（不限制其他能力） |
+| `expect` | 后台步骤的输出校验：`{ "includes": "必须出现的文字"（可为数组）, "minChars": 最少字数 }`。不合格时自动重跑一次并提醒它输出完整交付物，还不合格按执行失败处理，不会把进度说明之类的内容存成文档 |
 | `args` | 这一步额外追加的 CLI 参数 |
 | `ask` | 是否允许这一步向你提问，覆盖顶层 `askUser` |
 | `maxAsks` | 最多追问几轮（默认 5），超过后让它按自己的推荐决定 |
@@ -341,7 +360,7 @@ aiflow schedule rm|enable|disable <id>
 ### when 条件
 
 - `"confirm:要做前端吗？"`：运行到这一步时问你 y/n。
-- 其他情况写表达式，可用：`has('步骤id','文字')`、`output('步骤id')`、`ran('步骤id')`、`changed('src/web/')`（git 工作区在该路径下有改动）、`task`、`iter`（当前循环轮次）。例如：`"!has('plan','无前端改动')"`。
+- 其他情况写表达式，可用：`has('步骤id','文字')`、`output('步骤id')`、`ran('步骤id')`、`changed('src/web/')`（git 工作区在该路径下有改动）、`task`、`iter`（当前循环轮次）、`redo`（拍板时选的退回目标步骤 id，拍板通过后清空）。例如：`"!has('plan','无前端改动')"`、`"redo === 'spec-revise'"`。
 
 ### 模板变量
 
@@ -421,7 +440,7 @@ qwen、copilot、cursor 也在识别列表里，但它们的调用参数没有�
 | 小改动也要跑很久 | 另建一个精简工作流（实现 → 审核），或给重步骤加 `when: "confirm:..."` |
 | 想对比哪个工具更适合某个角色 | 放进同一个 `parallel` 步骤跑同一任务，比较 `outputs\`（仅限只读任务） |
 
-建议常备几个工作流，按任务大小选用：`quick`（小改动）、`default`（新功能）、`omc`（需求模糊、你的 Claude 装了 OMC）、`bugfix`（先定位再修复）。
+建议常备几个工作流，按任务大小选用：`quick`（小改动）、`default`（新功能）、`team`（需求模糊、你的 Claude 装了 OMC）、`bugfix`（先定位再修复）。
 
 ## 常见问题与已知限制
 
